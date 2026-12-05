@@ -1,7 +1,21 @@
 <div align="center">
 
-<img src="docs/banner.svg" alt="NewTerminal-AI banner" width="100%">
+<img src="docs/assets/brand/banner.png" alt="NewTerminal-AI banner" width="100%">
 
+
+
+<!-- vet-brand-kit:start -->
+<p align="center">
+  <img src="docs/assets/brand/logo.svg" alt="NewTerminal AI logo" width="60" height="60">
+</p>
+
+<p align="center">
+  <a href="https://muhib-karim.github.io/NewTerminal-AI/"><img src="docs/assets/brand/btn-site.svg" alt="Live Homepage"></a>
+  <a href="#quick-start"><img src="docs/assets/brand/btn-quickstart.svg" alt="Install"></a>
+  <a href="#configuration"><img src="docs/assets/brand/btn-features.svg" alt="Features"></a>
+  <a href="SECURITY.md"><img src="docs/assets/brand/btn-security.svg" alt="Security"></a>
+</p>
+<!-- vet-brand-kit:end -->
 **Plain English in, PowerShell out, powered by local Ollama models.**
 
 [![CI](https://github.com/muhib-karim/NewTerminal-AI/actions/workflows/ci.yml/badge.svg)](https://github.com/muhib-karim/NewTerminal-AI/actions/workflows/ci.yml)
@@ -14,6 +28,13 @@
 ---
 
 NewTerminal-AI is a PowerShell module that turns natural-language requests ("show disk space", "find file notes.txt") into PowerShell commands. It uses a **local** LLM served by [Ollama](https://ollama.com), shows you the generated command, checks it with a [safety gate](#safety-gate), and then runs it, either automatically or after you confirm.
+
+
+<!-- vet-poster:start -->
+<p align="center">
+  <img src="docs/assets/brand/poster.png" alt="NewTerminal AI architecture overview" width="100%">
+</p>
+<!-- vet-poster:end -->
 
 ## Key features
 
