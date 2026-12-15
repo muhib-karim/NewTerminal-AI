@@ -117,3 +117,15 @@ testResults.xml
 
 # Keep Pester test files even on case-insensitive filesystems (see "*.test.*" above)
 !*.Tests.ps1
+
+# Rust accelerator build outputs & native compiled artifacts
+target/
+rust/ntai-fast/target/
+*.so
+*.dylib
+*.dll
+*.exe
+*.wasm
+*.pdb
+*.lib
+*.a

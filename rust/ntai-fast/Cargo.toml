@@ -1,0 +1,17 @@
+[package]
+name = "ntai-fast"
+version = "0.1.0"
+edition = "2021"
+description = "Native fat-LTO Rust accelerator for NewTerminal-AI (safety classification, secret redaction, intent detection, and history relevance scoring)"
+license = "MIT"
+publish = false
+
+[lib]
+name = "ntai_fast"
+crate-type = ["cdylib", "rlib"]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "symbols"

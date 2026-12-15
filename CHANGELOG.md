@@ -5,6 +5,24 @@ All notable changes to NewTerminal-AI will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.0] - 2026-12-15
+
+### Security
+- Hardened the AST safety gate against 32 additional bypass vectors: `$function:` drive command redefinition, `Invoke-Command` / `Start-Job` / `Start-ThreadJob` dynamic script blocks and `-FilePath`, `Set-ExecutionPolicy`, `Start-BitsTransfer`, `Set-Item`, `Set-Acl`, Windows Defender preference mutations, dynamic `.ForEach($var)` / `.Where($var)` / `ForEach-Object -MemberName $var` member calls, attached `git -c...` and dangerous `git config` execution keys (`core.sshCommand`, `core.fsmonitor`, `core.hooksPath`, `diff.external`, `credential.helper`, `filter.*`), `git --upload-pack` / `--receive-pack` / `archive --exec` / `mergetool`, versioned interpreters (`python3.12 -c`) and attached `-c`/`-e` payloads, attached `curl -o`/`--output=`/`-X DELETE`/`-T` and `wget -O`, nested shell flags anywhere after the shell name (`docker exec ... pwsh -NoProfile -EncodedCommand`), `env -S` quoted command strings, `sed -i`, `awk system(...)`, and `--flag=value` destructive words
+- Added `Protect-SensitiveText` secret & API-key redaction across command history storage, persisted history files, and Ollama error messages
+- Validated `NEWTERMINAL_AI_OLLAMA_URL` to accept only `http://` and `https://` schemes and made HTTP timeouts configurable via `NEWTERMINAL_AI_TIMEOUT_SEC` and `NEWTERMINAL_AI_CONNECT_TIMEOUT_SEC`
+
+### Added
+- Optional fat-LTO Rust C-ABI accelerator crate (`rust/ntai-fast`, header `rust/ntai-fast/include/ntai_fast.h`) wired transparently into `NewTerminal-AI.psm1` via cross-platform P/Invoke with a 100%-parity pure-PowerShell fallback (`NTAI_DISABLE_RUST=1`)
+- New exported helpers: `Protect-SensitiveText`, `Get-NaturalLanguageIntent`, `Find-RelevantHistory`, `Test-CommandSafetyBatch`, `Get-NTAIAcceleratorStatus`, `Save-CommandHistory`, `Import-CommandHistory`
+- Atomic UTF-8 file persistence (`Write-AtomicUtf8File` with `0600` permissions on Unix) for optional persistent history (`NEWTERMINAL_AI_HISTORY_FILE`) and `install.ps1` manifest/profile writes
+- Rust (`Cargo.toml`) and Go (`go.mod`) project detection in `Get-ContextInfo`
+- Reproducible parity benchmark (`benchmarks/bench_rust_accel.ps1`) achieving up to 86.37x speedup on batch safety classification
+
+### Performance
+- Hoisted compiled `[regex]` instances and converted linear safety-gate tables to O(1) `HashSet<string>` lookups
+- Replaced O(N^2) `$script:UserHistory +=` and command-token array reallocations with `List<object>`
+
 ## [2.2.0] - 2026-11-10
 
 This release replaces the destructive-command safety gate, fixes the bugs found in a production-readiness

@@ -1,19 +1,620 @@
 ﻿# NewTerminal-AI - Enhanced PowerShell Module with Natural Language Interface
-# Version: 2.2
+# Version: 2.3.0
 # Description: Provides natural language to PowerShell command conversion using local Ollama AI
 
 # Global variables
-# Both can be overridden via environment variables before importing the module
-$script:ModuleVersion = '2.2.0'
+# Overridable via environment variables before importing the module
+$script:ModuleVersion = '2.3.0'
 $script:OllamaBaseUrl = if ($env:NEWTERMINAL_AI_OLLAMA_URL) { $env:NEWTERMINAL_AI_OLLAMA_URL.TrimEnd('/') } else { "http://localhost:11434" }
 $script:OllamaModel = if ($env:NEWTERMINAL_AI_MODEL) { $env:NEWTERMINAL_AI_MODEL } else { "llama3.2:1b" }
-$script:UserHistory = @()
+$script:OllamaTimeoutSec = 30
+if ($env:NEWTERMINAL_AI_TIMEOUT_SEC) {
+    $parsedTimeout = 0
+    if ([int]::TryParse($env:NEWTERMINAL_AI_TIMEOUT_SEC, [ref]$parsedTimeout)) {
+        $script:OllamaTimeoutSec = [Math]::Max(1, [Math]::Min(600, $parsedTimeout))
+    }
+}
+$script:OllamaConnectTimeoutSec = 5
+if ($env:NEWTERMINAL_AI_CONNECT_TIMEOUT_SEC) {
+    $parsedConnect = 0
+    if ([int]::TryParse($env:NEWTERMINAL_AI_CONNECT_TIMEOUT_SEC, [ref]$parsedConnect)) {
+        $script:OllamaConnectTimeoutSec = [Math]::Max(1, [Math]::Min(60, $parsedConnect))
+    }
+}
+$script:HistoryMaxEntries = 50
+$script:UserHistory = [System.Collections.Generic.List[object]]::new()
 $script:SystemInfo = @{
     OS = [System.Environment]::OSVersion.Platform
     UserName = [System.Environment]::UserName
     MachineName = [System.Environment]::MachineName
     PowerShellVersion = $PSVersionTable.PSVersion.ToString()
 }
+
+#region Hoisted compiled regexes & O(1) lookup tables
+$script:RxOpt = [System.Text.RegularExpressions.RegexOptions]::Compiled
+$script:RxOptI = [System.Text.RegularExpressions.RegexOptions]::Compiled -bor [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
+$script:RxOptS = [System.Text.RegularExpressions.RegexOptions]::Compiled -bor [System.Text.RegularExpressions.RegexOptions]::Singleline
+
+$script:RxFencedBlock = [regex]::new('```[^\n`]*\n(.*?)(\n```|$)', $script:RxOptS)
+$script:RxInlineTicks = [regex]::new('^`{1,3}([^`]+)`{1,3}$', $script:RxOpt)
+$script:RxBareFenceLine = [regex]::new('^```', $script:RxOpt)
+$script:RxUnicodeDashFlag = [regex]::new('^[-\u2013\u2014\u2015]{1,2}([^-\u2013\u2014\u2015].*)$', $script:RxOpt)
+$script:RxAsciiDashFlag = [regex]::new('^-{1,2}([^-].*)$', $script:RxOpt)
+$script:RxDisallowedChars = [regex]::new('[\p{Cc}\p{Cf}-[\t\r\n]]', $script:RxOpt)
+$script:RxCmdletShape = [regex]::new('^([a-z]+)-(\w+)$', $script:RxOpt)
+$script:RxExeExt = [regex]::new('\.(exe|com|bat|cmd)$', $script:RxOptI)
+$script:RxShortLetters = [regex]::new('^-[a-zA-Z]+$', $script:RxOpt)
+$script:RxForceRefspec = [regex]::new('^(\+.*|:.+)$', $script:RxOpt)
+$script:RxGitDangerConfig = [regex]::new('^(alias\..+|core\.(sshcommand|pager|editor|fsmonitor|hookspath|gitproxy|askpass)|diff\.external|credential\.helper|sequence\.editor|filter\.[^.]+\.(clean|smudge)|difftool\.[^.]+\.cmd|mergetool\.[^.]+\.cmd)$', $script:RxOptI)
+$script:RxVersionedInterp = [regex]::new('^(python|perl|ruby|php|lua|node)[0-9.]+$', $script:RxOptI)
+$script:RxDurationOrNum = [regex]::new('^[\d.]+[smhd]?$', $script:RxOpt)
+$script:RxCommandWord = [regex]::new('^[\w.\\/:~-]+$', $script:RxOpt)
+$script:RxShellExecFlag = [regex]::new('^((-c|/c|/k|-command|-e|-ec|-enc\w*|-encodedcommand|-f|-file)|(-c|/c|/k)[^-\s].*)$', $script:RxOptI)
+$script:RxFindDanger = [regex]::new('^-(delete|exec|execdir|ok|okdir|fprint\w*|fls)$', $script:RxOptI)
+$script:RxChmodRecursive = [regex]::new('^-[a-zA-Z]*R', $script:RxOpt)
+$script:RxRobocopyDanger = [regex]::new('^/(mir|purge|move|mov)$', $script:RxOptI)
+$script:RxRsyncDanger = [regex]::new('^--(delete|remove-source-files)', $script:RxOptI)
+$script:RxSedInPlace = [regex]::new('^(--in-place(=.*)?|-[a-zA-Z]*i.*|-i.*)$', $script:RxOpt)
+$script:RxCurlOut = [regex]::new('^(--output(=.*)?|--output-dir(=.*)?|--remote-name(-all)?|-[oO].+|-[a-zA-Z]*[oO][a-zA-Z]*)$', $script:RxOpt)
+$script:RxCurlUpload = [regex]::new('^(-T|--upload-file(=.*)?)$', $script:RxOpt)
+$script:RxWgetOut = [regex]::new('^(--output-document(=.*)?|-O.+|-[a-zA-Z]*O[a-zA-Z]*)$', $script:RxOpt)
+$script:RxGateNullDevice = [regex]::new('^(nul:?|/dev/null|\\\\\.\\nul|\$null)$', $script:RxOptI)
+$script:RxGateRegistryPath = [regex]::new('^(registry::|hk(lm|cu|cr|u|cc):|hkey_)', $script:RxOptI)
+$script:RxAliasOrFuncPath = [regex]::new('^(alias|function):', $script:RxOptI)
+$script:RxGateDestructiveWord = [regex]::new('^(delete|del|destroy|purge|prune|remove|rm|rmi|rb|rmdir|rd|unlink|shred|srm|sdelete|uninstall|drop|wipe|wipefs|erase\w*|format|mkfs\S*|diskpart|fdisk|parted|dd|mkswap|kill|pkill|killall|taskkill|truncate|reset|force|hard|mirror|overwrite|nuke|stop|restart|shutdown|reboot|poweroff|halt)$', $script:RxOptI)
+$script:RxGateMemberDeny = [regex]::new('^(Delete\w*|Remove\w*|Clear\w*|Kill|Terminate\w*|Stop\w*|Restart\w*|Reboot|Shutdown|Win32Shutdown\w*|CloseMainWindow|Uninstall\w*|Format|Truncate|Erase\w*|Purge\w*|Wipe\w*|Drop\w*|Destroy\w*|Create\w*|Open\w*|Save\w*|MoveTo|CopyTo|Start|Run|Exec\w*|ShellExecute\w*|Invoke\w*|DynamicInvoke|NewScriptBlock|ExpandString|GetMethods?|GetMembers?|GetConstructors?|Load\w*|Download\w*|Encrypt|SetLength|SetAccessControl|SetValue)$', $script:RxOptI)
+
+# Hoisted secret-redaction regexes (exact precedence parity with rust/ntai-fast/src/redact.rs)
+$script:RxRedactPem = [regex]::new('-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----|[^\r\n]*)', $script:RxOpt)
+$script:RxRedactUrlCreds = [regex]::new('(?<=://)[^\s/@"''<>:;]+:[^\s/@"''<>;]+(?=@)', $script:RxOpt)
+$script:RxRedactGithub = [regex]::new('(?<![A-Za-z0-9_])(?:github\x5fpat\x5f[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9_-]{20,})', $script:RxOpt)
+$script:RxRedactStripe = [regex]::new('(?<![A-Za-z0-9_])(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}', $script:RxOpt)
+$script:RxRedactApiKey = [regex]::new('(?<![A-Za-z0-9_])(?:sk\x2dant\x2d[A-Za-z0-9_-]{16,}|sk\x2dproj\x2d[A-Za-z0-9_-]{16,}|sk\x2d[A-Za-z0-9_-]{20,})', $script:RxOpt)
+$script:RxRedactAws = [regex]::new('(?<![A-Za-z0-9_])(?:AKIA|ASIA)[A-Z0-9]{16}(?![A-Za-z0-9])', $script:RxOpt)
+$script:RxRedactSlack = [regex]::new('(?<![A-Za-z0-9_])xox[baprs]-[A-Za-z0-9_-]{12,}', $script:RxOpt)
+$script:RxRedactGoogle = [regex]::new('(?<![A-Za-z0-9_])AIza[A-Za-z0-9_-]{30,}', $script:RxOpt)
+$script:RxRedactJwt = [regex]::new('(?<![A-Za-z0-9_])eyJ[A-Za-z0-9_+/-=]{5,}\.eyJ[A-Za-z0-9_+/-=]{5,}\.[A-Za-z0-9_+/-=]{8,}', $script:RxOpt)
+$script:RxRedactAuthHeader = [regex]::new('(?<![A-Za-z0-9_])((?:Bearer|Basic)[ \t]+)(?!\[REDACTED)([A-Za-z0-9._+/-=]{8,})', $script:RxOptI)
+$script:RxRedactKeyValue = [regex]::new('(?<![A-Za-z0-9_])((?:--?)?(?:api_key|apikey|api-key|x-api-key|secret_key|secret-key|secret|client_secret|client-secret|access_token|access-token|auth_token|auth-token|refresh_token|github_token|openai_api_key|anthropic_api_key|aws_secret_access_key|password|passwd|pwd|token|private_key)["'']?(?:[ \t]*[=:][ \t]*|[ \t]+))(["'']?)(?!\$|\[REDACTED)([^\s;,)}\]"''\r\n]{4,})', $script:RxOptI)
+$script:RxWordToken = [regex]::new('[A-Za-z0-9]+', $script:RxOpt)
+#endregion Hoisted compiled regexes & O(1) lookup tables
+
+#region Native Rust Accelerator Bridge (ntai_fast C-ABI with 100%-parity PS fallback)
+$script:RustNativeAvailable = $false
+$script:RustLibraryPath = $null
+
+function Initialize-NTAIRustBridge {
+    if ($PSVersionTable.PSVersion.Major -lt 7) {
+        return
+    }
+    try {
+        if (-not ('NewTerminalAI.RustNativeBridge' -as [type])) {
+            $bridgeCode = @'
+using System;
+using System.IO;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace NewTerminalAI
+{
+    [StructLayout(LayoutKind.Sequential)]
+    public struct NtaiBuf
+    {
+        public IntPtr Ptr;
+        public UIntPtr Len;
+    }
+
+    public static class RustNativeBridge
+    {
+        private static readonly object InitLock = new object();
+        private static bool _resolverInstalled;
+        private static string _libraryPath;
+
+        [DllImport("ntai_fast", CallingConvention = CallingConvention.Cdecl)]
+        private static extern uint ntai_abi_version();
+
+        [DllImport("ntai_fast", CallingConvention = CallingConvention.Cdecl)]
+        private static extern void ntai_free_buf(NtaiBuf buf);
+
+        [DllImport("ntai_fast", CallingConvention = CallingConvention.Cdecl)]
+        private static extern int ntai_has_disallowed_chars(byte[] ptr, UIntPtr len);
+
+        [DllImport("ntai_fast", CallingConvention = CallingConvention.Cdecl)]
+        private static extern NtaiBuf ntai_classify_named_command(
+            byte[] namePtr, UIntPtr nameLen,
+            byte[] tokensPtr, UIntPtr tokensLen,
+            byte piped, uint depth);
+
+        [DllImport("ntai_fast", CallingConvention = CallingConvention.Cdecl)]
+        private static extern NtaiBuf ntai_classify_command(byte[] cmdPtr, UIntPtr cmdLen);
+
+        [DllImport("ntai_fast", CallingConvention = CallingConvention.Cdecl)]
+        private static extern NtaiBuf ntai_classify_command_batch(byte[] batchPtr, UIntPtr batchLen);
+
+        [DllImport("ntai_fast", CallingConvention = CallingConvention.Cdecl)]
+        private static extern NtaiBuf ntai_redact_secrets(byte[] textPtr, UIntPtr textLen);
+
+        [DllImport("ntai_fast", CallingConvention = CallingConvention.Cdecl)]
+        private static extern NtaiBuf ntai_redact_batch(byte[] batchPtr, UIntPtr batchLen);
+
+        [DllImport("ntai_fast", CallingConvention = CallingConvention.Cdecl)]
+        private static extern NtaiBuf ntai_clean_command(byte[] respPtr, UIntPtr respLen);
+
+        [DllImport("ntai_fast", CallingConvention = CallingConvention.Cdecl)]
+        private static extern NtaiBuf ntai_detect_intent(byte[] queryPtr, UIntPtr queryLen);
+
+        [DllImport("ntai_fast", CallingConvention = CallingConvention.Cdecl)]
+        private static extern NtaiBuf ntai_detect_intent_batch(byte[] batchPtr, UIntPtr batchLen);
+
+        [DllImport("ntai_fast", CallingConvention = CallingConvention.Cdecl)]
+        private static extern long ntai_score_history_batch(
+            byte[] queryPtr, UIntPtr queryLen,
+            byte[] pathTypePtr, UIntPtr pathTypeLen,
+            byte[] entriesPtr, UIntPtr entriesLen,
+            [Out] double[] outScores, UIntPtr outCapacity);
+
+        private static IntPtr ResolveLibrary(string libraryName, Assembly assembly, DllImportSearchPath? searchPath)
+        {
+            if (libraryName == "ntai_fast" && !string.IsNullOrEmpty(_libraryPath))
+            {
+                if (NativeLibrary.TryLoad(_libraryPath, out IntPtr handle))
+                {
+                    return handle;
+                }
+            }
+            return IntPtr.Zero;
+        }
+
+        public static string TryInitialize(string[] candidatePaths)
+        {
+            lock (InitLock)
+            {
+                if (!_resolverInstalled)
+                {
+                    NativeLibrary.SetDllImportResolver(typeof(RustNativeBridge).Assembly, ResolveLibrary);
+                    _resolverInstalled = true;
+                }
+
+                foreach (string candidate in candidatePaths)
+                {
+                    if (string.IsNullOrWhiteSpace(candidate) || !File.Exists(candidate))
+                    {
+                        continue;
+                    }
+                    try
+                    {
+                        if (NativeLibrary.TryLoad(candidate, out IntPtr handle))
+                        {
+                            NativeLibrary.Free(handle);
+                            _libraryPath = candidate;
+                            if (ntai_abi_version() == 1)
+                            {
+                                return candidate;
+                            }
+                        }
+                    }
+                    catch
+                    {
+                        // Probe next candidate
+                    }
+                }
+                return null;
+            }
+        }
+
+        private static string ConsumeBuf(NtaiBuf buf)
+        {
+            if (buf.Ptr == IntPtr.Zero || buf.Len == UIntPtr.Zero)
+            {
+                return string.Empty;
+            }
+            try
+            {
+                int length = checked((int)buf.Len.ToUInt64());
+                byte[] managed = new byte[length];
+                Marshal.Copy(buf.Ptr, managed, 0, length);
+                return Encoding.UTF8.GetString(managed);
+            }
+            finally
+            {
+                ntai_free_buf(buf);
+            }
+        }
+
+        public static uint AbiVersion() => ntai_abi_version();
+
+        public static bool HasDisallowedChars(string input)
+        {
+            if (string.IsNullOrEmpty(input)) return false;
+            byte[] bytes = Encoding.UTF8.GetBytes(input);
+            return ntai_has_disallowed_chars(bytes, (UIntPtr)bytes.Length) > 0;
+        }
+
+        public static string ClassifyNamedCommand(string name, string encodedTokens, bool piped, uint depth)
+        {
+            byte[] nameBytes = Encoding.UTF8.GetBytes(name ?? string.Empty);
+            byte[] tokBytes = Encoding.UTF8.GetBytes(encodedTokens ?? string.Empty);
+            NtaiBuf buf = ntai_classify_named_command(
+                nameBytes, (UIntPtr)nameBytes.Length,
+                tokBytes, (UIntPtr)tokBytes.Length,
+                piped ? (byte)1 : (byte)0,
+                depth);
+            string res = ConsumeBuf(buf);
+            return string.IsNullOrEmpty(res) ? null : res;
+        }
+
+        public static string ClassifyCommand(string command)
+        {
+            byte[] bytes = Encoding.UTF8.GetBytes(command ?? string.Empty);
+            return ConsumeBuf(ntai_classify_command(bytes, (UIntPtr)bytes.Length));
+        }
+
+        public static string ClassifyCommandBatch(string nulSeparatedBatch)
+        {
+            byte[] bytes = Encoding.UTF8.GetBytes(nulSeparatedBatch ?? string.Empty);
+            return ConsumeBuf(ntai_classify_command_batch(bytes, (UIntPtr)bytes.Length));
+        }
+
+        public static string RedactSecrets(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return string.Empty;
+            byte[] bytes = Encoding.UTF8.GetBytes(text);
+            return ConsumeBuf(ntai_redact_secrets(bytes, (UIntPtr)bytes.Length));
+        }
+
+        public static string RedactBatch(string nulSeparatedBatch)
+        {
+            if (string.IsNullOrEmpty(nulSeparatedBatch)) return string.Empty;
+            byte[] bytes = Encoding.UTF8.GetBytes(nulSeparatedBatch);
+            return ConsumeBuf(ntai_redact_batch(bytes, (UIntPtr)bytes.Length));
+        }
+
+        public static string CleanCommand(string response)
+        {
+            if (string.IsNullOrEmpty(response)) return string.Empty;
+            byte[] bytes = Encoding.UTF8.GetBytes(response);
+            return ConsumeBuf(ntai_clean_command(bytes, (UIntPtr)bytes.Length));
+        }
+
+        public static string DetectIntent(string query)
+        {
+            byte[] bytes = Encoding.UTF8.GetBytes(query ?? string.Empty);
+            return ConsumeBuf(ntai_detect_intent(bytes, (UIntPtr)bytes.Length));
+        }
+
+        public static string DetectIntentBatch(string nulSeparatedBatch)
+        {
+            byte[] bytes = Encoding.UTF8.GetBytes(nulSeparatedBatch ?? string.Empty);
+            return ConsumeBuf(ntai_detect_intent_batch(bytes, (UIntPtr)bytes.Length));
+        }
+
+        public static double[] ScoreHistoryBatch(string query, string currentPathType, string encodedEntries, int count)
+        {
+            if (count <= 0) return Array.Empty<double>();
+            byte[] qBytes = Encoding.UTF8.GetBytes(query ?? string.Empty);
+            byte[] pBytes = Encoding.UTF8.GetBytes(currentPathType ?? string.Empty);
+            byte[] eBytes = Encoding.UTF8.GetBytes(encodedEntries ?? string.Empty);
+            double[] scores = new double[count];
+            long written = ntai_score_history_batch(
+                qBytes, (UIntPtr)qBytes.Length,
+                pBytes, (UIntPtr)pBytes.Length,
+                eBytes, (UIntPtr)eBytes.Length,
+                scores, (UIntPtr)count);
+            if (written < 0)
+            {
+                throw new InvalidOperationException("ntai_score_history_batch failed");
+            }
+            return scores;
+        }
+    }
+}
+'@
+            Add-Type -TypeDefinition $bridgeCode -Language CSharp -ErrorAction Stop
+        }
+
+        $libName = if ([System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform([System.Runtime.InteropServices.OSPlatform]::Windows)) {
+            'ntai_fast.dll'
+        } elseif ([System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform([System.Runtime.InteropServices.OSPlatform]::OSX)) {
+            'libntai_fast.dylib'
+        } else {
+            'libntai_fast.so'
+        }
+
+        $candidates = [System.Collections.Generic.List[string]]::new()
+        if ($env:NTAI_RUST_LIB) { $candidates.Add($env:NTAI_RUST_LIB) }
+        $candidates.Add((Join-Path $PSScriptRoot "rust/ntai-fast/target/release/$libName"))
+        $candidates.Add((Join-Path $PSScriptRoot "native/$libName"))
+        $candidates.Add((Join-Path $PSScriptRoot $libName))
+
+        $loaded = [NewTerminalAI.RustNativeBridge]::TryInitialize($candidates.ToArray())
+        if ($loaded) {
+            $script:RustNativeAvailable = $true
+            $script:RustLibraryPath = $loaded
+        }
+    } catch {
+        $script:RustNativeAvailable = $false
+        $script:RustLibraryPath = $null
+    }
+}
+
+function Test-NTAIRustActive {
+    if ($env:NTAI_DISABLE_RUST -eq '1') { return $false }
+    return $script:RustNativeAvailable
+}
+
+function Get-NTAIAcceleratorStatus {
+    $active = Test-NTAIRustActive
+    return [pscustomobject]@{
+        Backend     = if ($active) { 'Rust' } else { 'PowerShell' }
+        RustLoaded  = $script:RustNativeAvailable
+        Disabled    = ($env:NTAI_DISABLE_RUST -eq '1')
+        LibraryPath = $script:RustLibraryPath
+        AbiVersion  = if ($script:RustNativeAvailable) { [NewTerminalAI.RustNativeBridge]::AbiVersion() } else { 0 }
+    }
+}
+
+Initialize-NTAIRustBridge
+#endregion Native Rust Accelerator Bridge
+
+#region Secret Redaction
+function Invoke-PurePsSecretRedaction {
+    param([string]$InputText)
+
+    if ([string]::IsNullOrEmpty($InputText)) { return '' }
+    $s = $InputText
+    $s = $script:RxRedactPem.Replace($s, '[REDACTED:PRIVATE_KEY]')
+    $s = $script:RxRedactUrlCreds.Replace($s, '[REDACTED:CREDENTIALS]')
+    $s = $script:RxRedactGithub.Replace($s, '[REDACTED:GITHUB_TOKEN]')
+    $s = $script:RxRedactStripe.Replace($s, '[REDACTED:STRIPE_KEY]')
+    $s = $script:RxRedactApiKey.Replace($s, '[REDACTED:API_KEY]')
+    $s = $script:RxRedactAws.Replace($s, '[REDACTED:AWS_KEY]')
+    $s = $script:RxRedactSlack.Replace($s, '[REDACTED:SLACK_TOKEN]')
+    $s = $script:RxRedactGoogle.Replace($s, '[REDACTED:GOOGLE_KEY]')
+    $s = $script:RxRedactJwt.Replace($s, '[REDACTED:JWT]')
+    $s = $script:RxRedactAuthHeader.Replace($s, '${1}[REDACTED:TOKEN]')
+    $s = $script:RxRedactKeyValue.Replace($s, '${1}${2}[REDACTED:SECRET]')
+    return $s
+}
+
+function Protect-SensitiveText {
+    param(
+        [Parameter(Mandatory = $false, Position = 0, ValueFromPipeline = $true)]
+        [AllowEmptyString()]
+        [string[]]$Text
+    )
+
+    begin {
+        $items = [System.Collections.Generic.List[string]]::new()
+    }
+    process {
+        if ($null -eq $Text) { return }
+        foreach ($entry in $Text) {
+            $items.Add($(if ($null -eq $entry) { '' } else { $entry }))
+        }
+    }
+    end {
+        if ($items.Count -eq 0) { return }
+        if ($items.Count -eq 1) {
+            $single = $items[0]
+            if (Test-NTAIRustActive) {
+                return [NewTerminalAI.RustNativeBridge]::RedactSecrets($single)
+            }
+            return Invoke-PurePsSecretRedaction -InputText $single
+        }
+        if (Test-NTAIRustActive) {
+            $joined = [string]::Join("`0", $items)
+            $redactedJoined = [NewTerminalAI.RustNativeBridge]::RedactBatch($joined)
+            return @($redactedJoined.Split([char]0))
+        }
+        $results = [System.Collections.Generic.List[string]]::new($items.Count)
+        foreach ($item in $items) {
+            $results.Add((Invoke-PurePsSecretRedaction -InputText $item))
+        }
+        return $results.ToArray()
+    }
+}
+#endregion Secret Redaction
+
+#region Atomic File Persistence
+function Write-AtomicUtf8File {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Path,
+        [Parameter(Mandatory = $true)]
+        [AllowEmptyString()]
+        [string]$Content,
+        [switch]$RestrictPermissions
+    )
+
+    $fullPath = [System.IO.Path]::GetFullPath($Path)
+    $parent = [System.IO.Path]::GetDirectoryName($fullPath)
+    if ($parent -and -not (Test-Path -LiteralPath $parent)) {
+        New-Item -ItemType Directory -Path $parent -Force | Out-Null
+    }
+    $leaf = [System.IO.Path]::GetFileName($fullPath)
+    $tmpPath = Join-Path $parent ".$leaf.$PID.$([guid]::NewGuid().ToString('N')).tmp"
+    $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+    $bytes = $utf8NoBom.GetBytes($Content)
+
+    try {
+        $fs = [System.IO.FileStream]::new(
+            $tmpPath,
+            [System.IO.FileMode]::CreateNew,
+            [System.IO.FileAccess]::Write,
+            [System.IO.FileShare]::None
+        )
+        try {
+            $fs.Write($bytes, 0, $bytes.Length)
+            $fs.Flush($true)
+        } finally {
+            $fs.Dispose()
+        }
+
+        if ($RestrictPermissions -and -not [System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform([System.Runtime.InteropServices.OSPlatform]::Windows)) {
+            $ownerRW = [System.IO.UnixFileMode]::UserRead -bor [System.IO.UnixFileMode]::UserWrite
+            [System.IO.File]::SetUnixFileMode($tmpPath, $ownerRW)
+        }
+
+        if ($PSVersionTable.PSVersion.Major -ge 7) {
+            [System.IO.File]::Move($tmpPath, $fullPath, $true)
+        } else {
+            if (Test-Path -LiteralPath $fullPath) {
+                [System.IO.File]::Replace($tmpPath, $fullPath, $null)
+            } else {
+                [System.IO.File]::Move($tmpPath, $fullPath)
+            }
+        }
+    } catch {
+        if (Test-Path -LiteralPath $tmpPath) {
+            Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue
+        }
+        throw
+    }
+}
+#endregion Atomic File Persistence
+
+#region Intent Detection & Clean Command Extraction
+$script:IntentCategories = @(
+    @{ Name = 'git';        Words = [System.Collections.Generic.HashSet[string]]::new([string[]]@('git','branch','commit','merge','rebase','stash','diff','clone','push','pull','checkout','repo','repository','tag'), [System.StringComparer]::OrdinalIgnoreCase) }
+    @{ Name = 'disk';       Words = [System.Collections.Generic.HashSet[string]]::new([string[]]@('disk','drive','storage','partition','volume','space','df','du','free'), [System.StringComparer]::OrdinalIgnoreCase) }
+    @{ Name = 'process';    Words = [System.Collections.Generic.HashSet[string]]::new([string[]]@('process','processes','cpu','memory','ram','pid','kill','task','running','top'), [System.StringComparer]::OrdinalIgnoreCase) }
+    @{ Name = 'network';    Words = [System.Collections.Generic.HashSet[string]]::new([string[]]@('network','ip','port','ports','dns','ping','socket','http','url','wifi','firewall','connection','connections','curl','download'), [System.StringComparer]::OrdinalIgnoreCase) }
+    @{ Name = 'service';    Words = [System.Collections.Generic.HashSet[string]]::new([string[]]@('service','services','daemon','systemd','restart','status'), [System.StringComparer]::OrdinalIgnoreCase) }
+    @{ Name = 'archive';    Words = [System.Collections.Generic.HashSet[string]]::new([string[]]@('zip','unzip','tar','gzip','archive','compress','extract'), [System.StringComparer]::OrdinalIgnoreCase) }
+    @{ Name = 'package';    Words = [System.Collections.Generic.HashSet[string]]::new([string[]]@('npm','pip','cargo','dotnet','nuget','winget','brew','apt','package','module'), [System.StringComparer]::OrdinalIgnoreCase) }
+    @{ Name = 'filesystem'; Words = [System.Collections.Generic.HashSet[string]]::new([string[]]@('file','files','folder','folders','directory','directories','dir','path','copy','move','rename','find','search','list','create','read','delete','size','large','extension'), [System.StringComparer]::OrdinalIgnoreCase) }
+    @{ Name = 'system';     Words = [System.Collections.Generic.HashSet[string]]::new([string[]]@('system','os','uptime','hostname','user','whoami','env','environment','date','time','version','hardware','laptop','machine'), [System.StringComparer]::OrdinalIgnoreCase) }
+)
+
+function ConvertFrom-IntentWire {
+    param([string]$Raw)
+    $parts = $Raw.Split('|', 4)
+    $kws = if ($parts.Length -ge 4 -and $parts[3]) { @($parts[3].Split(',')) } else { @() }
+    $scoreMilli = if ($parts.Length -ge 3 -and $parts[2]) { [int]$parts[2] } else { 0 }
+    return [pscustomobject]@{
+        Category        = if ($parts.Length -ge 1 -and $parts[0]) { $parts[0] } else { 'general' }
+        IsModelQuery    = ($parts.Length -ge 2 -and $parts[1] -eq '1')
+        Score           = [Math]::Round($scoreMilli / 1000.0, 3)
+        MatchedKeywords = $kws
+    }
+}
+
+function Get-PurePsIntentSingle {
+    param([string]$SingleQuery)
+
+    $words = [System.Collections.Generic.List[string]]::new()
+    if ($SingleQuery) {
+        foreach ($m in $script:RxWordToken.Matches($SingleQuery)) {
+            $words.Add($m.Value.ToLowerInvariant())
+        }
+    }
+    if ($words.Count -eq 0) {
+        return [pscustomobject]@{ Category = 'general'; IsModelQuery = $false; Score = 0.0; MatchedKeywords = @() }
+    }
+
+    $isModel = $false
+    $qPos = -1
+    for ($i = 0; $i -lt $words.Count; $i++) {
+        if ($words[$i] -eq 'what' -or $words[$i] -eq 'which' -or (($i + 1 -lt $words.Count) -and ($words[$i] -eq 'tell' -or $words[$i] -eq 'show') -and $words[$i + 1] -eq 'me')) {
+            $qPos = $i
+            break
+        }
+    }
+    if ($qPos -ge 0) {
+        for ($j = $qPos; $j -lt $words.Count; $j++) {
+            if ($words[$j] -eq 'llm') { $isModel = $true; break }
+            if (($j + 1 -lt $words.Count) -and ($words[$j] -eq 'ai' -or $words[$j] -eq 'language') -and $words[$j + 1] -eq 'model') {
+                $isModel = $true; break
+            }
+        }
+    }
+    if (-not $isModel) {
+        $wwPos = -1
+        for ($i = 0; $i -lt $words.Count; $i++) {
+            if ($words[$i] -eq 'what' -or $words[$i] -eq 'which') { $wwPos = $i; break }
+        }
+        if ($wwPos -ge 0) {
+            for ($j = $wwPos; $j -lt $words.Count; $j++) {
+                if ($words[$j] -eq 'model' -and ($j + 2 -lt $words.Count)) {
+                    $pair = "$($words[$j + 1]) $($words[$j + 2])"
+                    if ($pair -in 'are you', 'do you', 'you are', 'you use', 'am i') {
+                        $isModel = $true; break
+                    }
+                    if ($words[$j + 1] -eq 'is' -and ($words[$j + 2] -in 'this', 'running') -and ($j + 3 -eq $words.Count)) {
+                        $isModel = $true; break
+                    }
+                }
+            }
+        }
+    }
+    if ($isModel) {
+        return [pscustomobject]@{ Category = 'model_query'; IsModelQuery = $true; Score = 1.0; MatchedKeywords = @('model') }
+    }
+
+    $wordSet = [System.Collections.Generic.HashSet[string]]::new($words, [System.StringComparer]::OrdinalIgnoreCase)
+    $bestCat = 'general'
+    $bestHits = [System.Collections.Generic.List[string]]::new()
+    foreach ($cat in $script:IntentCategories) {
+        $hits = [System.Collections.Generic.List[string]]::new()
+        foreach ($kw in $cat.Words) {
+            if ($wordSet.Contains($kw)) { $hits.Add($kw) }
+        }
+        if ($hits.Count -gt $bestHits.Count) {
+            $bestCat = $cat.Name
+            $bestHits = $hits
+        }
+    }
+    if ($bestHits.Count -eq 0) {
+        return [pscustomobject]@{ Category = 'general'; IsModelQuery = $false; Score = 0.0; MatchedKeywords = @() }
+    }
+    $scoreMilli = [Math]::Min(1000, [int][Math]::Floor(($bestHits.Count * 1000) / $words.Count))
+    return [pscustomobject]@{
+        Category        = $bestCat
+        IsModelQuery    = $false
+        Score           = [Math]::Round($scoreMilli / 1000.0, 3)
+        MatchedKeywords = $bestHits.ToArray()
+    }
+}
+
+function Get-NaturalLanguageIntent {
+    param(
+        [Parameter(Mandatory = $false, Position = 0)]
+        [AllowEmptyString()]
+        [string[]]$Query = @('')
+    )
+
+    if ($null -eq $Query -or $Query.Count -eq 0) {
+        return Get-PurePsIntentSingle -SingleQuery ''
+    }
+
+    if ($Query.Count -eq 1) {
+        $single = if ($null -eq $Query[0]) { '' } else { $Query[0] }
+        if (Test-NTAIRustActive) {
+            return ConvertFrom-IntentWire -Raw ([NewTerminalAI.RustNativeBridge]::DetectIntent($single))
+        }
+        return Get-PurePsIntentSingle -SingleQuery $single
+    }
+
+    if (Test-NTAIRustActive) {
+        $joined = [string]::Join("`0", $Query)
+        $rawOut = [NewTerminalAI.RustNativeBridge]::DetectIntentBatch($joined)
+        $parts = $rawOut.Split([char]0)
+        $out = [System.Collections.Generic.List[object]]::new($Query.Count)
+        for ($i = 0; $i -lt $Query.Count; $i++) {
+            $wire = if ($i -lt $parts.Length) { $parts[$i] } else { 'general|0|0|' }
+            $out.Add((ConvertFrom-IntentWire -Raw $wire))
+        }
+        return $out.ToArray()
+    }
+
+    $out = [System.Collections.Generic.List[object]]::new($Query.Count)
+    foreach ($q in $Query) {
+        $out.Add((Get-PurePsIntentSingle -SingleQuery $(if ($null -eq $q) { '' } else { $q })))
+    }
+    return $out.ToArray()
+}
+#endregion Intent Detection & Clean Command Extraction
 
 function Write-AIResponse {
     param(
@@ -44,9 +645,22 @@ function Write-AIResponse {
     Write-Host "$prefix $Message" -ForegroundColor $color
 }
 
+function Test-OllamaBaseUrl {
+    param([string]$BaseUrl)
+    if ([string]::IsNullOrWhiteSpace($BaseUrl)) { return $false }
+    $uri = $null
+    if (-not [System.Uri]::TryCreate($BaseUrl, [System.UriKind]::Absolute, [ref]$uri)) {
+        return $false
+    }
+    return ($uri.Scheme -eq 'http' -or $uri.Scheme -eq 'https')
+}
+
 function Test-OllamaConnection {
+    if (-not (Test-OllamaBaseUrl -BaseUrl $script:OllamaBaseUrl)) {
+        return $false
+    }
     try {
-        Invoke-RestMethod -Uri "$script:OllamaBaseUrl/api/tags" -Method Get -TimeoutSec 5 | Out-Null
+        Invoke-RestMethod -Uri "$script:OllamaBaseUrl/api/tags" -Method Get -TimeoutSec $script:OllamaConnectTimeoutSec -ErrorAction Stop | Out-Null
         return $true
     }
     catch {
@@ -60,6 +674,10 @@ function Invoke-OllamaAPI {
         [string]$SystemPrompt = "",
         [string]$Model = $script:OllamaModel
     )
+
+    if (-not (Test-OllamaBaseUrl -BaseUrl $script:OllamaBaseUrl)) {
+        throw "Invalid Ollama URL configured (must use http:// or https://)"
+    }
 
     $body = @{
         model = $Model
@@ -76,11 +694,15 @@ function Invoke-OllamaAPI {
     try {
         # The explicit charset matters on Windows PowerShell 5.1, which otherwise sends a string body as
         # ISO-8859-1 and garbles any non-ASCII character in the request.
-        $response = Invoke-RestMethod -Uri "$script:OllamaBaseUrl/api/generate" -Method Post -Body $body -ContentType "application/json; charset=utf-8" -TimeoutSec 30
-        return $response.response
+        $response = Invoke-RestMethod -Uri "$script:OllamaBaseUrl/api/generate" -Method Post -Body $body -ContentType "application/json; charset=utf-8" -TimeoutSec $script:OllamaTimeoutSec -ErrorAction Stop
+        if ($null -eq $response -or $null -eq $response.response) {
+            return ""
+        }
+        return [string]$response.response
     }
     catch {
-        throw "Ollama API call failed: $($_.Exception.Message)"
+        $safeMsg = Protect-SensitiveText -Text $_.Exception.Message
+        throw "Ollama API call failed: $safeMsg"
     }
 }
 
@@ -138,6 +760,12 @@ function Get-ContextInfo {
     elseif ((Test-Path "requirements.txt") -or (Test-Path "*.py")) {
         $pathType = "Python Project"
     }
+    elseif (Test-Path "Cargo.toml") {
+        $pathType = "Rust Project"
+    }
+    elseif (Test-Path "go.mod") {
+        $pathType = "Go Project"
+    }
 
     return @{
         Path = $currentPath.Path
@@ -154,11 +782,9 @@ function Get-CommandSuggestion {
 
     $context = Get-ContextInfo
 
-    # Answer questions about the AI model locally. The wording has to point at the AI itself:
-    # "what is the model of this laptop" is a hardware question and must go to the LLM.
-    if ($NaturalLanguage -match "(?i)\b(what|which|tell me|show me)\b.*\b(ai model|llm|language model)\b" -or
-        $NaturalLanguage -match "(?i)\b(what|which)\b.*\bmodel\s+(are you|do you|you are|you use|am i)\b" -or
-        $NaturalLanguage -match "(?i)\b(what|which)\b.*\bmodel\s+is\s+(this|running)\s*\??\s*$") {
+    # Answer questions about the AI model locally. Hardware questions go to the LLM.
+    $intent = Get-NaturalLanguageIntent -Query $NaturalLanguage
+    if ($intent.IsModelQuery) {
         return "Write-Host 'Current AI Model: $script:OllamaModel' -ForegroundColor Green"
     }
 
@@ -226,6 +852,7 @@ Output: Get-ChildItem
 
     try {
         $response = Invoke-OllamaAPI -Prompt $NaturalLanguage -SystemPrompt $systemPrompt
+        if ($null -eq $response) { return "" }
         return $response.Trim()
     }
     catch {
@@ -242,19 +869,29 @@ function ConvertTo-CleanCommand {
 
     if (-not $Response) { return "" }
 
+    if (Test-NTAIRustActive) {
+        return [NewTerminalAI.RustNativeBridge]::CleanCommand($Response)
+    }
+
     $text = ($Response -replace "`r`n", "`n").Trim()
 
-    $fenced = [regex]::Match($text, '(?s)```[^\n`]*\n(.*?)(\n```|$)')
+    $fenced = $script:RxFencedBlock.Match($text)
     if ($fenced.Success) {
         return $fenced.Groups[1].Value.Trim()
     }
 
-    if ($text -match '^`{1,3}([^`]+)`{1,3}$') {
-        return $Matches[1].Trim()
+    $inline = $script:RxInlineTicks.Match($text)
+    if ($inline.Success) {
+        return $inline.Groups[1].Value.Trim()
     }
 
-    $lines = $text -split "`n" | Where-Object { $_.Trim() -notmatch '^```' }
-    return ($lines -join "`n").Trim()
+    $kept = [System.Collections.Generic.List[string]]::new()
+    foreach ($line in $text.Split("`n")) {
+        if (-not $script:RxBareFenceLine.IsMatch($line.Trim())) {
+            $kept.Add($line)
+        }
+    }
+    return ([string]::Join("`n", $kept)).Trim()
 }
 
 #region Safety gate
@@ -273,7 +910,6 @@ function ConvertTo-CleanCommand {
 # user-defined function does when it is run by name.
 # ---------------------------------------------------------------------------------------------
 
-# Aliases (and same-named native tools) mapped to the cmdlet whose rules apply.
 $script:GateAlias = @{
     'ri' = 'remove-item'; 'rm' = 'remove-item'; 'rmdir' = 'remove-item'; 'rd' = 'remove-item'; 'del' = 'remove-item'; 'erase' = 'remove-item'
     'rp' = 'remove-itemproperty'; 'clc' = 'clear-content'; 'cli' = 'clear-item'; 'clp' = 'clear-itemproperty'
@@ -288,7 +924,6 @@ $script:GateAlias = @{
     'r' = 'invoke-history'; 'ihy' = 'invoke-history'; 'ii' = 'invoke-item'
 }
 
-# Any cmdlet with one of these verbs is flagged, except the harmless ones listed below.
 $script:GateDestructiveVerb = @{
     'remove'    = 'deletes something'
     'clear'     = 'erases content'
@@ -298,44 +933,57 @@ $script:GateDestructiveVerb = @{
     'stop'      = 'stops a process, a service or the computer'
     'restart'   = 'restarts a service or the computer'
 }
-$script:GateVerbExempt = @(
+
+$script:GateVerbExempt = [System.Collections.Generic.HashSet[string]]::new([string[]]@(
     'clear-host', 'clear-variable', 'clear-history', 'remove-variable', 'remove-module', 'remove-job',
     'remove-event', 'remove-typedata', 'remove-psbreakpoint', 'remove-pssession',
     'format-table', 'format-list', 'format-wide', 'format-custom', 'format-hex',
     'stop-job', 'stop-transcript'
-)
+), [System.StringComparer]::OrdinalIgnoreCase)
 
-# Cmdlets flagged whatever their arguments are.
 $script:GateFlaggedCmdlet = @{
-    'invoke-expression'        = 'executes a string as code'
-    'add-type'                 = 'compiles and loads code'
-    'invoke-history'           = 're-runs an earlier command'
-    'invoke-item'              = 'opens a file with its default handler, which runs executables and scripts'
-    'set-alias'                = 'redefines a command name'
-    'new-alias'                = 'redefines a command name'
-    'import-alias'             = 'redefines command names'
-    'invoke-cimmethod'         = 'calls a CIM/WMI method'
-    'invoke-wmimethod'         = 'calls a CIM/WMI method'
-    'set-content'              = 'overwrites a file'
-    'out-file'                 = 'overwrites a file'
-    'export-csv'               = 'overwrites a file'
-    'export-clixml'            = 'overwrites a file'
-    'initialize-disk'          = 're-initialises a disk'
-    'initialize-volume'        = 're-initialises a volume'
-    'set-partition'            = 'changes a partition'
-    'resize-partition'         = 'changes a partition'
-    'set-disk'                 = 'changes a disk'
-    'restore-computer'         = 'rolls the system back to a restore point'
-    'unregister-scheduledtask' = 'deletes a scheduled task'
-    'start-transcript'         = 'overwrites a file'
-    'register-scheduledtask'   = 'schedules a command to run later, where the gate cannot check it'
-    'register-scheduledjob'    = 'schedules a command to run later, where the gate cannot check it'
-    'new-service'              = 'installs a service that runs a command the gate cannot check'
+    'invoke-expression'              = 'executes a string as code'
+    'invoke-command'                 = 'executes a script block or file locally or remotely'
+    'add-type'                       = 'compiles and loads code'
+    'invoke-history'                 = 're-runs an earlier command'
+    'invoke-item'                    = 'opens a file with its default handler, which runs executables and scripts'
+    'set-alias'                      = 'redefines a command name'
+    'new-alias'                      = 'redefines a command name'
+    'import-alias'                   = 'redefines command names'
+    'invoke-cimmethod'               = 'calls a CIM/WMI method'
+    'invoke-wmimethod'               = 'calls a CIM/WMI method'
+    'set-content'                    = 'overwrites a file'
+    'out-file'                       = 'overwrites a file'
+    'export-csv'                     = 'overwrites a file'
+    'export-clixml'                  = 'overwrites a file'
+    'set-item'                       = 'overwrites a file, variable or provider item'
+    'set-executionpolicy'            = 'changes the PowerShell script execution policy'
+    'start-bitstransfer'             = 'downloads or uploads files and can overwrite existing files'
+    'set-acl'                        = 'modifies file or registry access permissions'
+    'set-mppreference'               = 'changes Windows Defender security settings'
+    'add-mppreference'               = 'changes Windows Defender security exclusions'
+    'enable-psremoting'              = 'enables remote PowerShell execution'
+    'disable-bitlocker'              = 'disables disk encryption'
+    'disable-localuser'              = 'disables a local user account'
+    'disable-scheduledtask'          = 'disables a scheduled task'
+    'disable-windowsoptionalfeature' = 'disables a Windows system feature'
+    'register-objectevent'           = 'registers an event handler that runs code asynchronously'
+    'register-cimindicationevent'    = 'registers an event handler that runs code asynchronously'
+    'register-wmievent'              = 'registers an event handler that runs code asynchronously'
+    'initialize-disk'                = 're-initialises a disk'
+    'initialize-volume'              = 're-initialises a volume'
+    'set-partition'                  = 'changes a partition'
+    'resize-partition'               = 'changes a partition'
+    'set-disk'                       = 'changes a disk'
+    'restore-computer'               = 'rolls the system back to a restore point'
+    'unregister-scheduledtask'       = 'deletes a scheduled task'
+    'start-transcript'               = 'overwrites a file'
+    'register-scheduledtask'         = 'schedules a command to run later, where the gate cannot check it'
+    'register-scheduledjob'          = 'schedules a command to run later, where the gate cannot check it'
+    'new-service'                    = 'installs a service that runs a command the gate cannot check'
 }
 
-# Verbs that mark a Verb-Noun name as a PowerShell command. A hyphenated name with any other first
-# part (apt-get, docker-compose, pwsh-preview) is a native program and gets the native rules.
-$script:GateKnownVerb = @(
+$script:GateKnownVerb = [System.Collections.Generic.HashSet[string]]::new([string[]]@(
     'add', 'approve', 'assert', 'backup', 'block', 'build', 'checkpoint', 'clear', 'close', 'compare', 'complete',
     'compress', 'confirm', 'connect', 'convert', 'convertfrom', 'convertto', 'copy', 'debug', 'deny', 'deploy',
     'disable', 'disconnect', 'dismount', 'edit', 'enable', 'enter', 'exit', 'expand', 'export', 'find', 'format',
@@ -346,18 +994,16 @@ $script:GateKnownVerb = @(
     'stop', 'submit', 'suspend', 'switch', 'sync', 'test', 'trace', 'unblock', 'undo', 'uninstall', 'unlock',
     'unprotect', 'unpublish', 'unregister', 'update', 'use', 'wait', 'watch', 'write',
     'foreach', 'where', 'sort', 'tee'
-)
+), [System.StringComparer]::OrdinalIgnoreCase)
 
-# -Force on a cmdlet with one of these verbs only widens what is read (e.g. Get-ChildItem -Force).
-$script:GateReadOnlyVerb = @(
+$script:GateReadOnlyVerb = [System.Collections.Generic.HashSet[string]]::new([string[]]@(
     'get', 'test', 'select', 'where', 'sort', 'group', 'format', 'measure', 'find', 'show', 'resolve',
     'import', 'write', 'read', 'convertto', 'convertfrom', 'join', 'split', 'compare', 'foreach', 'search'
-)
+), [System.StringComparer]::OrdinalIgnoreCase)
 
-# Native programs flagged whatever their arguments are.
 $script:GateNativeAlways = @{}
 foreach ($name in 'sudo', 'doas', 'su', 'runas', 'gsudo', 'pkexec') { $script:GateNativeAlways[$name] = 'runs a command with elevated rights' }
-$script:GateShell = @('powershell', 'pwsh', 'cmd', 'bash', 'sh', 'zsh', 'dash', 'ksh', 'csh', 'tcsh', 'fish', 'wsl', 'ssh')
+$script:GateShell = [System.Collections.Generic.HashSet[string]]::new([string[]]@('powershell', 'pwsh', 'cmd', 'bash', 'sh', 'zsh', 'dash', 'ksh', 'csh', 'tcsh', 'fish', 'wsl', 'ssh'), [System.StringComparer]::OrdinalIgnoreCase)
 foreach ($name in $script:GateShell) { $script:GateNativeAlways[$name] = 'starts a nested shell the gate cannot inspect' }
 foreach ($name in 'mshta', 'wscript', 'cscript', 'rundll32', 'regsvr32', 'wmic', 'forfiles', 'schtasks', 'at', 'crontab') { $script:GateNativeAlways[$name] = 'launches code the gate cannot inspect' }
 foreach ($name in 'unlink', 'shred', 'srm', 'sdelete', 'wipe', 'truncate') { $script:GateNativeAlways[$name] = 'deletes or truncates files' }
@@ -366,38 +1012,27 @@ foreach ($name in 'shutdown', 'reboot', 'poweroff', 'halt', 'logoff', 'init', 't
 foreach ($name in 'pkill', 'killall', 'taskkill', 'tskill') { $script:GateNativeAlways[$name] = 'kills processes' }
 foreach ($name in 'regedit') { $script:GateNativeAlways[$name] = 'modifies the registry' }
 
-# Interpreters, with the single-letter switches (case-sensitive) that make them run inline code.
 $script:GateInterpreter = @{
     'python' = 'c'; 'python2' = 'c'; 'python3' = 'c'; 'py' = 'c'; 'perl' = 'eE'; 'ruby' = 'e'
     'node' = 'ep'; 'nodejs' = 'ep'; 'bun' = 'ep'; 'deno' = ''; 'php' = 'r'; 'lua' = 'e'; 'osascript' = 'e'
 }
 
-# Programs that run another program: the inner command is checked as well.
-$script:GateWrapper = @('env', 'nohup', 'nice', 'ionice', 'time', 'command', 'exec', 'xargs', 'stdbuf', 'timeout', 'watch', 'busybox', 'setsid')
+$script:GateWrapper = [System.Collections.Generic.HashSet[string]]::new([string[]]@('env', 'nohup', 'nice', 'ionice', 'time', 'command', 'exec', 'xargs', 'stdbuf', 'timeout', 'watch', 'busybox', 'setsid'), [System.StringComparer]::OrdinalIgnoreCase)
 
-# Programs that are only allowed with a read-only subcommand.
 $script:GateSafeSubcommand = @{
-    'reg'       = @('query', 'compare')
-    'systemctl' = @('status', 'list-units', 'list-unit-files', 'list-timers', 'list-sockets', 'list-jobs', 'list-dependencies', 'is-active', 'is-enabled', 'is-failed', 'show', 'cat', 'get-default', 'help')
-    'diskutil'  = @('list', 'info')
-    'launchctl' = @('list', 'print')
+    'reg'       = [System.Collections.Generic.HashSet[string]]::new([string[]]@('query', 'compare'), [System.StringComparer]::OrdinalIgnoreCase)
+    'systemctl' = [System.Collections.Generic.HashSet[string]]::new([string[]]@('status', 'list-units', 'list-unit-files', 'list-timers', 'list-sockets', 'list-jobs', 'list-dependencies', 'is-active', 'is-enabled', 'is-failed', 'show', 'cat', 'get-default', 'help'), [System.StringComparer]::OrdinalIgnoreCase)
+    'diskutil'  = [System.Collections.Generic.HashSet[string]]::new([string[]]@('list', 'info'), [System.StringComparer]::OrdinalIgnoreCase)
+    'launchctl' = [System.Collections.Generic.HashSet[string]]::new([string[]]@('list', 'print'), [System.StringComparer]::OrdinalIgnoreCase)
 }
 
-# Programs that only read, search or print: their arguments are data, so the word heuristic is skipped.
-$script:GateReadOnlyNative = @(
+$script:GateReadOnlyNative = [System.Collections.Generic.HashSet[string]]::new([string[]]@(
     'grep', 'egrep', 'fgrep', 'rg', 'ag', 'ack', 'findstr', 'cat', 'type', 'more', 'less', 'head', 'tail', 'wc', 'sort',
     'uniq', 'cut', 'tr', 'echo', 'printf', 'man', 'which', 'where', 'whereis', 'whoami', 'hostname', 'date', 'ls', 'dir',
     'tree', 'ps', 'top', 'df', 'du', 'free', 'uname', 'ping', 'tracert', 'traceroute', 'nslookup', 'dig', 'ipconfig',
     'ifconfig', 'netstat', 'lsblk', 'id'
-)
+), [System.StringComparer]::OrdinalIgnoreCase)
 
-# For any other unknown program, an argument that is one of these whole words flags the command.
-$script:GateDestructiveWord = '^(delete|del|destroy|purge|prune|remove|rm|rmi|rb|rmdir|rd|unlink|shred|srm|sdelete|uninstall|drop|wipe|wipefs|erase\w*|format|mkfs\S*|diskpart|fdisk|parted|dd|mkswap|kill|pkill|killall|taskkill|truncate|reset|force|hard|mirror|overwrite|nuke|stop|restart|shutdown|reboot|poweroff|halt)$'
-
-# Instance methods flagged by name (a computed method name is always flagged).
-$script:GateMemberDeny = '^(Delete\w*|Remove\w*|Clear\w*|Kill|Terminate\w*|Stop\w*|Restart\w*|Reboot|Shutdown|Win32Shutdown\w*|CloseMainWindow|Uninstall\w*|Format|Truncate|Erase\w*|Purge\w*|Wipe\w*|Drop\w*|Destroy\w*|Create\w*|Open\w*|Save\w*|MoveTo|CopyTo|Start|Run|Exec\w*|ShellExecute\w*|Invoke\w*|DynamicInvoke|NewScriptBlock|ExpandString|GetMethods?|GetMembers?|GetConstructors?|Load\w*|Download\w*|Encrypt|SetLength|SetAccessControl|SetValue)$'
-
-# .NET types whose static members may be called. '.' allows every member; otherwise a member regex.
 $script:GateSafeType = @{}
 foreach ($name in 'math', 'string', 'char', 'int', 'int16', 'int32', 'int64', 'long', 'uint32', 'uint64', 'double', 'single', 'float',
     'decimal', 'bool', 'boolean', 'byte', 'bigint', 'numerics.biginteger', 'datetime', 'datetimeoffset', 'timespan', 'timezoneinfo',
@@ -415,13 +1050,9 @@ $script:GateSafeType['io.directory'] = '^(Exists|GetFiles|GetDirectories|GetFile
 $script:GateSafeType['io.driveinfo'] = '^GetDrives$'
 $script:GateSafeType['security.principal.windowsidentity'] = '^GetCurrent$'
 
-$script:GateNullDevice = '^(nul:?|/dev/null|\\\\\.\\nul|\$null)$'
-$script:GateRegistryPath = '^(registry::|hk(lm|cu|cr|u|cc):|hkey_)'
 $script:GateAstNamespace = 'System.Management.Automation.Language.'
 
 function ConvertTo-GateToken {
-    # Turns one command element into a token the rules can reason about:
-    #   Kind = param | const | null | block | dyn, Text = its text, Flag = the switch name if it looks like one.
     param($Element)
 
     $ns = $script:GateAstNamespace
@@ -435,8 +1066,8 @@ function ConvertTo-GateToken {
     if ($typeName -eq "${ns}StringConstantExpressionAst") {
         $value = [string]$Element.Value
         $flag = $null
-        # Quoted or double-dashed switches ('-c', --force) are not parameter nodes, but still switches.
-        if ($value -match '^[-\u2013\u2014\u2015]{1,2}([^-\u2013\u2014\u2015].*)$') { $flag = $Matches[1].ToLowerInvariant() }
+        $m = $script:RxUnicodeDashFlag.Match($value)
+        if ($m.Success) { $flag = $m.Groups[1].Value.ToLowerInvariant() }
         return [pscustomobject]@{ Kind = 'const'; Text = $value; Flag = $flag; Arg = $null }
     }
     if ($typeName -eq "${ns}VariableExpressionAst" -and $Element.VariablePath.UserPath -eq 'null') {
@@ -449,24 +1080,27 @@ function ConvertTo-GateToken {
         return [pscustomobject]@{ Kind = 'const'; Text = [string]$Element.Value; Flag = $null; Arg = $null }
     }
     if ($typeName -eq "${ns}ArrayLiteralAst") {
-        $items = foreach ($item in $Element.Elements) { ConvertTo-GateToken -Element $item }
-        return $items
+        $items = [System.Collections.Generic.List[object]]::new()
+        foreach ($item in $Element.Elements) {
+            foreach ($sub in @(ConvertTo-GateToken -Element $item)) {
+                $items.Add($sub)
+            }
+        }
+        return $items.ToArray()
     }
-    # Variables, subexpressions, strings with embedded expressions: the value is only known at run time.
     return [pscustomobject]@{ Kind = 'dyn'; Text = '<dynamic>'; Flag = $null; Arg = $null }
 }
 
 function ConvertTo-GateTextToken {
-    # Same token shape, built from a plain word (used for the argument strings of Start-Process).
     param([string]$Text)
 
     $flag = $null
-    if ($Text -match '^-{1,2}([^-].*)$') { $flag = $Matches[1].ToLowerInvariant() }
+    $m = $script:RxAsciiDashFlag.Match($Text)
+    if ($m.Success) { $flag = $m.Groups[1].Value.ToLowerInvariant() }
     return [pscustomobject]@{ Kind = 'const'; Text = $Text; Flag = $flag; Arg = $null }
 }
 
 function Test-GateFlag {
-    # True when a switch is present, in full or abbreviated to at least $Min characters (-Recurse, -Rec, -r).
     param($Tokens, [string]$Full, [int]$Min = 1)
 
     foreach ($token in $Tokens) {
@@ -478,7 +1112,6 @@ function Test-GateFlag {
 }
 
 function Get-GateFlagValue {
-    # The literal value given to a parameter (-ItemType Directory, -ItemType:Directory), or $null.
     param($Tokens, [string]$Full, [int]$Min = 1)
 
     for ($i = 0; $i -lt $Tokens.Count; $i++) {
@@ -491,11 +1124,10 @@ function Get-GateFlagValue {
 }
 
 function Test-GitLongOption {
-    # git accepts any unambiguous abbreviation of a long option (--har for --hard).
     param([string[]]$Word, [string[]]$Name)
 
     foreach ($current in $Word) {
-        if ($current -notlike '--?*') { continue }
+        if (-not $current.StartsWith('--') -or $current.Length -lt 4) { continue }
         $option = ($current.Substring(2) -split '=')[0].ToLowerInvariant()
         if ($option.Length -lt 2) { continue }
         foreach ($candidate in $Name) {
@@ -506,20 +1138,21 @@ function Test-GitLongOption {
 }
 
 function Get-GitCommandRisk {
-    # git is the native tool generated most often, so it gets precise rules instead of the word heuristic.
     param([string[]]$Word, [bool]$HasDynamic)
 
     if ($HasDynamic) { return 'git is called with arguments that are only known at run time' }
 
-    # Skip global options to find the subcommand.
     $i = 0
     while ($i -lt $Word.Count) {
         $current = $Word[$i]
-        if ($current -cin '-c', '--config-env', '--exec-path' -or $current -like '--exec-path=*' -or $current -like '--config-env=*') {
+        if ($current -cin '-c', '--config-env', '--exec-path' -or
+            $current -like '--exec-path=*' -or
+            $current -like '--config-env=*' -or
+            ($current.StartsWith('-c', [System.StringComparison]::Ordinal) -and $current.Length -gt 2)) {
             return 'git -c / --exec-path can redefine what git runs'
         }
         if ($current -cin '-C', '--git-dir', '--work-tree', '--namespace') { $i += 2; continue }
-        if ($current -like '-*') { $i++; continue }
+        if ($current.StartsWith('-')) { $i++; continue }
         break
     }
     if ($i -ge $Word.Count) { return $null }
@@ -527,10 +1160,19 @@ function Get-GitCommandRisk {
     $sub = $Word[$i].ToLowerInvariant()
     $rest = @()
     if ($i + 1 -lt $Word.Count) { $rest = @($Word[($i + 1)..($Word.Count - 1)]) }
-    $restLower = @($rest | ForEach-Object { $_.ToLowerInvariant() })
-    # Letters of the single-dash switches, case kept: "-df" and "-d -f" both give "df".
-    $short = -join @($rest | Where-Object { $_ -cmatch '^-[a-zA-Z]+$' } | ForEach-Object { $_.Substring(1) })
-    $positional = @($rest | Where-Object { $_ -notlike '-*' })
+    $restLower = [System.Collections.Generic.List[string]]::new($rest.Count)
+    $shortBuilder = [System.Text.StringBuilder]::new()
+    $positional = [System.Collections.Generic.List[string]]::new()
+    foreach ($w in $rest) {
+        $restLower.Add($w.ToLowerInvariant())
+        if ($script:RxShortLetters.IsMatch($w)) {
+            [void]$shortBuilder.Append($w.Substring(1))
+        }
+        if (-not $w.StartsWith('-')) {
+            $positional.Add($w)
+        }
+    }
+    $short = $shortBuilder.ToString()
 
     switch ($sub) {
         'reset' { if (Test-GitLongOption -Word $rest -Name 'hard', 'merge', 'keep') { return 'git reset --hard discards local work' } }
@@ -539,7 +1181,6 @@ function Get-GitCommandRisk {
             if ($rest -contains '--' -or $rest -contains '.' -or $short -cmatch 'f' -or (Test-GitLongOption -Word $rest -Name 'force')) {
                 return 'git checkout discards local changes'
             }
-            # "git checkout main file.txt" overwrites the file; "-b new start" just creates a branch.
             $createsBranch = $short -cmatch '[bBt]' -or (Test-GitLongOption -Word $rest -Name 'orphan', 'track')
             if ($positional.Count -ge 2 -and -not $createsBranch) { return 'git checkout overwrites files with another version' }
         }
@@ -550,7 +1191,14 @@ function Get-GitCommandRisk {
             if (-not $staged -or $worktree) { return 'git restore discards local changes' }
         }
         'push' {
-            if ($short -cmatch '[fd]' -or (Test-GitLongOption -Word $rest -Name 'force', 'force-with-lease', 'force-if-includes', 'delete', 'mirror', 'prune') -or $rest -match '^(\+.*|:.+)$') {
+            if (Test-GitLongOption -Word $rest -Name 'receive-pack', 'exec') {
+                return 'git push --receive-pack / --exec runs an arbitrary command'
+            }
+            $hasRefspec = $false
+            foreach ($rw in $rest) {
+                if ($script:RxForceRefspec.IsMatch($rw)) { $hasRefspec = $true; break }
+            }
+            if ($short -cmatch '[fd]' -or (Test-GitLongOption -Word $rest -Name 'force', 'force-with-lease', 'force-if-includes', 'delete', 'mirror', 'prune') -or $hasRefspec) {
                 return 'git push rewrites or deletes remote refs'
             }
         }
@@ -559,11 +1207,11 @@ function Get-GitCommandRisk {
             $force = $short -cmatch 'f' -or (Test-GitLongOption -Word $rest -Name 'force')
             if ($short -cmatch 'D' -or ($delete -and $force)) { return 'git branch -D force-deletes a branch' }
         }
-        'stash' { if ($restLower -match '^(drop|clear)$') { return 'git stash drop/clear deletes stashed work' } }
+        'stash' { if ($restLower -contains 'drop' -or $restLower -contains 'clear') { return 'git stash drop/clear deletes stashed work' } }
         'rm' { if (-not (Test-GitLongOption -Word $rest -Name 'cached')) { return 'git rm deletes files' } }
-        'reflog' { if ($restLower -match '^(expire|delete)$') { return 'git reflog expire/delete removes recovery data' } }
+        'reflog' { if ($restLower -contains 'expire' -or $restLower -contains 'delete') { return 'git reflog expire/delete removes recovery data' } }
         'gc' { if (Test-GitLongOption -Word $rest -Name 'prune') { return 'git gc --prune removes recovery data' } }
-        'worktree' { if ($restLower -match '^(remove|prune)$') { return 'git worktree remove deletes a working tree' } }
+        'worktree' { if ($restLower -contains 'remove' -or $restLower -contains 'prune') { return 'git worktree remove deletes a working tree' } }
         'bisect' { if ($positional.Count -and $positional[0].ToLowerInvariant() -eq 'run') { return 'git bisect run executes an arbitrary command' } }
         'rebase' { if ($short -cmatch '[xe]' -or (Test-GitLongOption -Word $rest -Name 'exec', 'command')) { return 'git rebase --exec runs an arbitrary command' } }
         'submodule' {
@@ -571,11 +1219,38 @@ function Get-GitCommandRisk {
             if ($restLower -contains 'foreach') { return 'git submodule foreach runs an arbitrary command' }
         }
         'difftool' { if ($short -cmatch '[xe]' -or (Test-GitLongOption -Word $rest -Name 'extcmd', 'command')) { return 'git difftool --extcmd runs an arbitrary command' } }
+        'mergetool' { if ($short -cmatch 't' -or (Test-GitLongOption -Word $rest -Name 'tool')) { return 'git mergetool can invoke an arbitrary command' } }
+        { $_ -in 'clone', 'fetch', 'pull', 'ls-remote' } {
+            if (Test-GitLongOption -Word $rest -Name 'upload-pack') { return 'git --upload-pack runs an arbitrary command' }
+        }
+        'archive' { if (Test-GitLongOption -Word $rest -Name 'exec') { return 'git archive --exec runs an arbitrary command' } }
         'update-ref' { if ($rest -ccontains '-d') { return 'git update-ref -d deletes a ref' } }
-        'config' { if ($restLower -match '^alias\.') { return 'git config alias can make git run arbitrary commands' } }
+        'config' {
+            foreach ($rl in $restLower) {
+                if ($script:RxGitDangerConfig.IsMatch($rl)) { return 'git config alias can make git run arbitrary commands' }
+            }
+        }
         { $_ -in 'filter-branch', 'filter-repo' } { return "git $sub rewrites history" }
     }
     return $null
+}
+
+function ConvertTo-EncodedGateToken {
+    param($Tokens)
+    if (-not $Tokens -or $Tokens.Count -eq 0) { return '' }
+    $sb = [System.Text.StringBuilder]::new($Tokens.Count * 16)
+    $first = $true
+    foreach ($t in $Tokens) {
+        if (-not $t) { continue }
+        if (-not $first) { [void]$sb.Append([char]0x1E) }
+        $first = $false
+        $kind = if ($t.Kind) { [string]$t.Kind } else { 'dyn' }
+        $text = if ($null -ne $t.Text) { ([string]$t.Text).Replace([char]0x1E, ' ').Replace([char]0x1F, ' ') } else { '' }
+        $flag = if ($t.Flag) { ([string]$t.Flag).Replace([char]0x1E, ' ').Replace([char]0x1F, ' ') } else { '' }
+        $arg = if ($t.Arg) { ([string]$t.Arg).Replace([char]0x1E, ' ').Replace([char]0x1F, ' ') } else { '' }
+        [void]$sb.Append($kind).Append([char]0x1F).Append($text).Append([char]0x1F).Append($flag).Append([char]0x1F).Append($arg)
+    }
+    return $sb.ToString()
 }
 
 function Get-NamedCommandRisk {
@@ -587,103 +1262,149 @@ function Get-NamedCommandRisk {
         [int]$Depth = 0
     )
 
-    $Tokens = @($Tokens | Where-Object { $_ })
+    $tokenList = [System.Collections.Generic.List[object]]::new()
+    if ($Tokens) {
+        foreach ($tok in $Tokens) {
+            if ($tok) { $tokenList.Add($tok) }
+        }
+    }
+
+    if (Test-NTAIRustActive) {
+        $encoded = ConvertTo-EncodedGateToken -Tokens $tokenList
+        return [NewTerminalAI.RustNativeBridge]::ClassifyNamedCommand($Name, $encoded, $Piped, [uint32]$Depth)
+    }
+
     if ($Depth -gt 6) { return 'commands are nested too deeply to analyse' }
 
     # "Module\Remove-Item", "/bin/rm" and "C:\Windows\System32\cmd.exe" all reduce to the bare name.
-    $n = ($Name -split '[\\/]')[-1].ToLowerInvariant() -replace '\.(exe|com|bat|cmd)$', ''
+    $n = $script:RxExeExt.Replace(($Name -split '[\\/]')[-1].ToLowerInvariant(), '')
     if (-not $n) { return $null }
     if ($script:GateAlias.ContainsKey($n)) { $n = $script:GateAlias[$n] }
 
-    $consts = @($Tokens | Where-Object { $_.Kind -eq 'const' } | ForEach-Object { $_.Text })
-    $hasDynamic = @($Tokens | Where-Object { $_.Kind -eq 'dyn' }).Count -gt 0
-    $words = @($Tokens | Where-Object { $_.Kind -eq 'const' -or $_.Kind -eq 'param' } | ForEach-Object { $_.Text })
-    $lower = @($words | ForEach-Object { $_.ToLowerInvariant() })
+    $consts = [System.Collections.Generic.List[string]]::new()
+    $words = [System.Collections.Generic.List[string]]::new()
+    $lower = [System.Collections.Generic.List[string]]::new()
+    $hasDynamic = $false
+    $hasBlock = $false
+    foreach ($t in $tokenList) {
+        if ($t.Kind -eq 'const') {
+            $consts.Add($t.Text)
+            $words.Add($t.Text)
+            $lower.Add($t.Text.ToLowerInvariant())
+        } elseif ($t.Kind -eq 'param') {
+            $words.Add($t.Text)
+            $lower.Add($t.Text.ToLowerInvariant())
+        } elseif ($t.Kind -eq 'dyn') {
+            $hasDynamic = $true
+        } elseif ($t.Kind -eq 'block') {
+            $hasBlock = $true
+        }
+    }
 
     # ---- PowerShell cmdlets -------------------------------------------------------------------
     if ($script:GateFlaggedCmdlet.ContainsKey($n)) { return "$n $($script:GateFlaggedCmdlet[$n])" }
 
-    if ($n -match '^([a-z]+)-(\w+)$' -and $script:GateKnownVerb -contains $Matches[1]) {
-        $verb = ($n -split '-')[0]
+    $cmdMatch = $script:RxCmdletShape.Match($n)
+    if ($cmdMatch.Success -and $script:GateKnownVerb.Contains($cmdMatch.Groups[1].Value)) {
+        $verb = $cmdMatch.Groups[1].Value
 
-        if ($script:GateDestructiveVerb.ContainsKey($verb) -and $script:GateVerbExempt -notcontains $n) {
+        if ($script:GateDestructiveVerb.ContainsKey($verb) -and -not $script:GateVerbExempt.Contains($n)) {
             return "$n $($script:GateDestructiveVerb[$verb])"
         }
-        if (Test-GateFlag -Tokens $Tokens -Full 'confirm' -Min 4) { return "$n overrides its confirmation prompt" }
+        if (Test-GateFlag -Tokens $tokenList -Full 'confirm' -Min 4) { return "$n overrides its confirmation prompt" }
 
         switch ($n) {
             'new-item' {
-                $itemType = Get-GateFlagValue -Tokens $Tokens -Full 'itemtype' -Min 1
-                if (-not $itemType) { $itemType = Get-GateFlagValue -Tokens $Tokens -Full 'type' -Min 2 }
-                if ((Test-GateFlag -Tokens $Tokens -Full 'force' -Min 1) -and "$itemType" -notmatch '^(directory|container)$') {
+                $itemType = Get-GateFlagValue -Tokens $tokenList -Full 'itemtype' -Min 1
+                if (-not $itemType) { $itemType = Get-GateFlagValue -Tokens $tokenList -Full 'type' -Min 2 }
+                if ((Test-GateFlag -Tokens $tokenList -Full 'force' -Min 1) -and "$itemType" -notmatch '^(directory|container)$') {
                     return 'new-item -Force replaces an existing file'
                 }
-                if ($lower -match '^(alias|function):') { return 'new-item redefines a command name' }
+                foreach ($lw in $lower) {
+                    if ($script:RxAliasOrFuncPath.IsMatch($lw)) { return 'new-item redefines a command name' }
+                }
                 return $null
             }
             'tee-object' {
-                $toVariable = Test-GateFlag -Tokens $Tokens -Full 'variable' -Min 1
-                $appends = Test-GateFlag -Tokens $Tokens -Full 'append' -Min 1
+                $toVariable = Test-GateFlag -Tokens $tokenList -Full 'variable' -Min 1
+                $appends = Test-GateFlag -Tokens $tokenList -Full 'append' -Min 1
                 if (-not $toVariable -and -not $appends) { return 'tee-object overwrites a file' }
                 return $null
             }
             { $_ -eq 'copy-item' -or $_ -eq 'move-item' } {
-                foreach ($token in $Tokens) {
-                    if ($token.Kind -eq 'null' -or ($token.Kind -eq 'const' -and $token.Text -match $script:GateNullDevice)) {
+                foreach ($token in $tokenList) {
+                    if ($token.Kind -eq 'null' -or ($token.Kind -eq 'const' -and $script:RxGateNullDevice.IsMatch($token.Text))) {
                         return "$n to or from the null device destroys the file"
                     }
                     if (-not $token.Flag) { continue }
-                    $isForce = $token.Flag -match '^(f|fo|for|forc|force)$'
-                    # Native clusters such as -rf / -fv, but not -Filter or -FromSession.
-                    $isCluster = $token.Flag -match '^[a-z]{2,4}$' -and $token.Flag -match 'f' -and $token.Flag -notmatch '^(fi|fro)'
+                    $isForce = $token.Flag -in 'f', 'fo', 'for', 'forc', 'force'
+                    $isCluster = $token.Flag -match '^[a-z]{2,4}$' -and $token.Flag.Contains('f') -and -not $token.Flag.StartsWith('fi') -and -not $token.Flag.StartsWith('fro')
                     if ($isForce -or $isCluster) { return "$n -Force overwrites the destination" }
                 }
-                if ($lower -match $script:GateRegistryPath) { return "$n writes to the registry" }
-                if ($lower -match '^(alias|function):') { return "$n redefines a command name" }
+                foreach ($lw in $lower) {
+                    if ($script:RxGateRegistryPath.IsMatch($lw)) { return "$n writes to the registry" }
+                    if ($script:RxAliasOrFuncPath.IsMatch($lw)) { return "$n redefines a command name" }
+                }
                 return $null
             }
             'foreach-object' {
-                # ForEach-Object Delete / -MemberName Delete calls that method on every input object.
                 foreach ($const in $consts) {
-                    if ($const -match $script:GateMemberDeny) { return "foreach-object calls the member '$const' on each object" }
+                    if ($script:RxGateMemberDeny.IsMatch($const)) { return "foreach-object calls the member '$const' on each object" }
+                }
+                $memberVal = Get-GateFlagValue -Tokens $tokenList -Full 'membername' -Min 1
+                if ($memberVal -eq '<dynamic>' -or ($hasDynamic -and -not $hasBlock)) {
+                    return 'foreach-object calls a member whose name is only known at run time'
                 }
                 return $null
             }
             'new-object' {
-                if (Test-GateFlag -Tokens $Tokens -Full 'comobject' -Min 1) { return 'new-object -ComObject creates a COM object the gate cannot inspect' }
-                $typeName = Get-GateFlagValue -Tokens $Tokens -Full 'typename' -Min 1
-                if (-not $typeName -and $consts.Count) { $typeName = $consts[0] }
+                if (Test-GateFlag -Tokens $tokenList -Full 'comobject' -Min 1) { return 'new-object -ComObject creates a COM object the gate cannot inspect' }
+                $typeName = Get-GateFlagValue -Tokens $tokenList -Full 'typename' -Min 1
+                if (-not $typeName -and $consts.Count -gt 0) { $typeName = $consts[0] }
                 $key = ("$typeName".ToLowerInvariant() -replace '^system\.', '' -replace '\[.*$', '')
                 if (-not $script:GateSafeType.ContainsKey($key)) { return "new-object creates the unvetted type '$typeName'" }
                 return $null
             }
+            { $_ -eq 'start-job' -or $_ -eq 'start-threadjob' } {
+                if (Test-GateFlag -Tokens $tokenList -Full 'filepath' -Min 1) { return "$n executes an external script file" }
+                if ($hasDynamic -and -not $hasBlock) { return "$n runs a script block that is only known at run time" }
+                return $null
+            }
             'start-process' {
                 if ($hasDynamic) { return 'start-process is given a target or arguments that are only known at run time' }
-                if (Test-GateFlag -Tokens $Tokens -Full 'verb' -Min 1) { return 'start-process -Verb can elevate the new process' }
-                # The target can sit anywhere among the arguments, so every word is tried as a command name.
-                $flat = @()
-                foreach ($const in $consts) { $flat += @($const -split '\s+' | Where-Object { $_ }) }
-                for ($i = 0; $i -lt [Math]::Min($flat.Count, 24); $i++) {
-                    if ($flat[$i] -match '^-' -or $flat[$i] -notmatch '^[\w.\\/:~-]+$') { continue }
-                    $rest = @()
-                    if ($i + 1 -lt $flat.Count) { $rest = @($flat[($i + 1)..($flat.Count - 1)] | ForEach-Object { ConvertTo-GateTextToken -Text $_ }) }
+                if (Test-GateFlag -Tokens $tokenList -Full 'verb' -Min 1) { return 'start-process -Verb can elevate the new process' }
+                $flat = [System.Collections.Generic.List[string]]::new()
+                foreach ($const in $consts) {
+                    foreach ($part in ($const -split '\s+')) {
+                        if ($part) { $flat.Add($part) }
+                    }
+                }
+                $limit = [Math]::Min($flat.Count, 24)
+                for ($i = 0; $i -lt $limit; $i++) {
+                    if ($flat[$i].StartsWith('-') -or -not $script:RxCommandWord.IsMatch($flat[$i])) { continue }
+                    $rest = [System.Collections.Generic.List[object]]::new()
+                    for ($k = $i + 1; $k -lt $flat.Count; $k++) {
+                        $rest.Add((ConvertTo-GateTextToken -Text $flat[$k]))
+                    }
                     $inner = Get-NamedCommandRisk -Name $flat[$i] -Tokens $rest -Depth ($Depth + 1)
                     if ($inner) { return "start-process launches: $inner" }
                 }
                 return $null
             }
             { $_ -eq 'invoke-webrequest' -or $_ -eq 'invoke-restmethod' } {
-                if (Test-GateFlag -Tokens $Tokens -Full 'outfile' -Min 1) { return "$n -OutFile overwrites a file" }
-                if ("$(Get-GateFlagValue -Tokens $Tokens -Full 'method' -Min 1)" -match '^delete$') { return "$n sends a DELETE request" }
+                if (Test-GateFlag -Tokens $tokenList -Full 'outfile' -Min 1) { return "$n -OutFile overwrites a file" }
+                if ("$(Get-GateFlagValue -Tokens $tokenList -Full 'method' -Min 1)" -match '^delete$') { return "$n sends a DELETE request" }
                 return $null
             }
         }
 
         if ($verb -in 'set', 'new', 'rename', 'move', 'copy') {
-            if ($lower -match $script:GateRegistryPath) { return "$n writes to the registry" }
-            if ($lower -match '^(alias|function):') { return "$n redefines a command name" }
+            foreach ($lw in $lower) {
+                if ($script:RxGateRegistryPath.IsMatch($lw)) { return "$n writes to the registry" }
+                if ($script:RxAliasOrFuncPath.IsMatch($lw)) { return "$n redefines a command name" }
+            }
         }
-        if ($script:GateReadOnlyVerb -notcontains $verb -and (Test-GateFlag -Tokens $Tokens -Full 'force' -Min 2)) {
+        if (-not $script:GateReadOnlyVerb.Contains($verb) -and (Test-GateFlag -Tokens $tokenList -Full 'force' -Min 2)) {
             return "$n -Force overrides a safety check"
         }
         return $null
@@ -691,28 +1412,59 @@ function Get-NamedCommandRisk {
 
     # ---- Native programs ----------------------------------------------------------------------
     if ($script:GateNativeAlways.ContainsKey($n)) { return "$n $($script:GateNativeAlways[$n])" }
-    if ($n -like 'pwsh*' -or $n -like 'powershell*') { return "$n starts a nested shell the gate cannot inspect" }
-    if ($n -like 'mkfs*') { return "$n formats a filesystem" }
+    if ($n.StartsWith('pwsh') -or $n.StartsWith('powershell')) { return "$n starts a nested shell the gate cannot inspect" }
+    if ($n.StartsWith('mkfs')) { return "$n formats a filesystem" }
 
-    if ($script:GateInterpreter.ContainsKey($n)) {
-        $letters = $script:GateInterpreter[$n]
-        foreach ($token in $Tokens) {
-            if ($token.Text -in '--eval', '--command', '--print', '--exec', '--execute' -or $token.Text -eq '-') { return "$n runs inline code the gate cannot inspect" }
-            if ($n -eq 'deno' -and $token.Text -eq 'eval') { return "$n runs inline code the gate cannot inspect" }
-            if ($letters -and $token.Text -cmatch '^-[a-zA-Z]{1,4}$' -and $token.Text.Substring(1) -cmatch "[$letters]") { return "$n runs inline code the gate cannot inspect" }
+    $interpKey = $n
+    if (-not $script:GateInterpreter.ContainsKey($interpKey)) {
+        $vm = $script:RxVersionedInterp.Match($n)
+        if ($vm.Success) { $interpKey = $vm.Groups[1].Value.ToLowerInvariant() }
+    }
+    if ($script:GateInterpreter.ContainsKey($interpKey)) {
+        $letters = $script:GateInterpreter[$interpKey]
+        foreach ($token in $tokenList) {
+            $txt = $token.Text
+            if ($txt -in '--eval', '--command', '--print', '--exec', '--execute' -or $txt -eq '-') { return "$n runs inline code the gate cannot inspect" }
+            if ($interpKey -eq 'deno' -and $txt -eq 'eval') { return "$n runs inline code the gate cannot inspect" }
+            if ($letters -and $txt.StartsWith('-') -and -not $txt.StartsWith('--') -and $txt.Length -ge 2) {
+                $restFlag = $txt.Substring(1)
+                if ($restFlag.Length -le 4 -and $restFlag -cmatch '^[a-zA-Z]+$' -and $restFlag -cmatch "[$letters]") {
+                    return "$n runs inline code the gate cannot inspect"
+                }
+                $prefixLen = 0
+                foreach ($ch in $restFlag.ToCharArray()) {
+                    if ($letters.IndexOf($ch) -ge 0 -and $prefixLen -le 3) {
+                        return "$n runs inline code the gate cannot inspect"
+                    }
+                    if ([char]::IsLetter($ch) -and [int]$ch -lt 128) { $prefixLen++ } else { break }
+                }
+            }
         }
-        $hasScriptArgument = @($Tokens | Where-Object { $_.Kind -ne 'param' -and -not $_.Flag }).Count -gt 0
+        $hasScriptArgument = $false
+        foreach ($t in $tokenList) {
+            if ($t.Kind -ne 'param' -and -not $t.Flag) { $hasScriptArgument = $true; break }
+        }
         if ($Piped -and -not $hasScriptArgument) { return "$n reads its program from the pipeline" }
         return $null
     }
 
-    if ($script:GateWrapper -contains $n) {
-        for ($i = 0; $i -lt $Tokens.Count; $i++) {
-            $token = $Tokens[$i]
+    if ($script:GateWrapper.Contains($n)) {
+        for ($i = 0; $i -lt $tokenList.Count; $i++) {
+            $token = $tokenList[$i]
             if ($token.Kind -eq 'dyn') { return "$n runs a command that is only known at run time" }
-            if ($token.Kind -ne 'const' -or $token.Flag -or $token.Text -match '=' -or $token.Text -match '^[\d.]+[smhd]?$') { continue }
-            $rest = @()
-            if ($i + 1 -lt $Tokens.Count) { $rest = @($Tokens[($i + 1)..($Tokens.Count - 1)]) }
+            if ($token.Kind -ne 'const' -or $token.Flag -or $token.Text.Contains('=') -or $script:RxDurationOrNum.IsMatch($token.Text)) { continue }
+            if ($token.Text -match '\s') {
+                $parts = @($token.Text -split '\s+' | Where-Object { $_ })
+                if ($parts.Count -gt 0) {
+                    $subToks = [System.Collections.Generic.List[object]]::new()
+                    for ($k = 1; $k -lt $parts.Count; $k++) { $subToks.Add((ConvertTo-GateTextToken -Text $parts[$k])) }
+                    $inner = Get-NamedCommandRisk -Name $parts[0] -Tokens $subToks -Depth ($Depth + 1)
+                    if ($inner) { return "$n runs: $inner" }
+                }
+                continue
+            }
+            $rest = [System.Collections.Generic.List[object]]::new()
+            for ($k = $i + 1; $k -lt $tokenList.Count; $k++) { $rest.Add($tokenList[$k]) }
             $inner = Get-NamedCommandRisk -Name $token.Text -Tokens $rest -Depth ($Depth + 1)
             if ($inner) { return "$n runs: $inner" }
         }
@@ -720,9 +1472,14 @@ function Get-NamedCommandRisk {
     }
 
     if ($script:GateSafeSubcommand.ContainsKey($n)) {
-        if ($Tokens.Count -eq 0) { return $null }
-        $subcommand = @($Tokens | Where-Object { $_.Kind -eq 'const' -and -not $_.Flag -and $_.Text -notmatch '^/' }) | Select-Object -First 1
-        if (-not $subcommand -or $script:GateSafeSubcommand[$n] -notcontains $subcommand.Text.ToLowerInvariant()) {
+        if ($tokenList.Count -eq 0) { return $null }
+        $subcommand = $null
+        foreach ($t in $tokenList) {
+            if ($t.Kind -eq 'const' -and -not $t.Flag -and -not $t.Text.StartsWith('/')) {
+                $subcommand = $t; break
+            }
+        }
+        if (-not $subcommand -or -not $script:GateSafeSubcommand[$n].Contains($subcommand.Text)) {
             return "$n is used with a subcommand that is not on its read-only list"
         }
         return $null
@@ -732,46 +1489,85 @@ function Get-NamedCommandRisk {
         return 'service changes the state of a system service'
     }
     if ($n -eq 'find') {
-        if ($lower -match '^-(delete|exec|execdir|ok|okdir|fprint\w*|fls)$') { return 'find -delete / -exec deletes files or runs commands' }
+        foreach ($lw in $lower) {
+            if ($script:RxFindDanger.IsMatch($lw)) { return 'find -delete / -exec deletes files or runs commands' }
+        }
         return $null
     }
     if ($n -in 'chmod', 'chown', 'chgrp') {
         foreach ($word in $words) {
-            if ($word -cmatch '^-[a-zA-Z]*R' -or $word -eq '--recursive') { return "$n -R changes permissions recursively" }
+            if ($script:RxChmodRecursive.IsMatch($word) -or $word -eq '--recursive') { return "$n -R changes permissions recursively" }
         }
         return $null
     }
     if ($n -eq 'robocopy') {
-        if ($lower -match '^/(mir|purge|move|mov)$') { return 'robocopy deletes files at the destination or the source' }
+        foreach ($lw in $lower) {
+            if ($script:RxRobocopyDanger.IsMatch($lw)) { return 'robocopy deletes files at the destination or the source' }
+        }
         return $null
     }
     if ($n -eq 'rsync') {
-        if ($lower -match '^--(delete|remove-source-files)') { return 'rsync deletes files' }
+        foreach ($lw in $lower) {
+            if ($script:RxRsyncDanger.IsMatch($lw)) { return 'rsync deletes files' }
+        }
         return $null
     }
-    if ($n -eq 'git') { return Get-GitCommandRisk -Word $words -HasDynamic $hasDynamic }
-
-    # Downloads written to a named file replace whatever is there (curl -o, wget -O).
-    if ($n -eq 'curl' -and ($words -cmatch '^(-[a-zA-Z]*[oO][a-zA-Z]*|--output|--output-dir|--remote-name(-all)?)$')) { return 'curl writes its download to a file' }
-    if ($n -eq 'wget' -and ($words -cmatch '^(-[a-zA-Z]*O[a-zA-Z]*|--output-document.*)$')) { return 'wget writes its download to a file' }
-
-    if ($script:GateReadOnlyNative -notcontains $n) {
+    if ($n -eq 'sed') {
+        foreach ($word in $words) {
+            if ($script:RxSedInPlace.IsMatch($word)) { return 'sed -i overwrites files in place' }
+        }
+        return $null
+    }
+    if ($n -in 'awk', 'gawk', 'mawk') {
         for ($i = 0; $i -lt $lower.Count; $i++) {
-            $word = $lower[$i]
-            if (($word -replace '^(--?|/)', '') -match $script:GateDestructiveWord) {
-                return "$n is called with the destructive-sounding argument '$word'"
-            }
-            # "docker exec web sh -c ...", "conhost cmd /c ...": a shell that is handed a command line.
-            $bare = ($word -split '[\\/]')[-1] -replace '\.(exe|com|bat|cmd)$', ''
-            if ($script:GateShell -contains $bare -and $i + 1 -lt $lower.Count -and $lower[$i + 1] -match '^(-c|/c|/k|-command|-e|-ec|-enc\w*)$') {
-                return "$n hands a command line to the shell '$bare'"
+            $lw = $lower[$i]
+            if ($lw.Contains('system(') -or $lw.Contains('system (') -or $lw.Contains('|&')) { return "$n executes external commands" }
+            if (($lw -eq '-i' -or $lw -eq '--include') -and $i + 1 -lt $lower.Count -and $lower[$i + 1] -eq 'inplace') {
+                return "$n -i inplace overwrites files in place"
             }
         }
-        # A quoted argument that is itself a command line: script -c "rm -rf ~".
+        return $null
+    }
+    if ($n -eq 'git') { return Get-GitCommandRisk -Word $words.ToArray() -HasDynamic $hasDynamic }
+
+    if ($n -eq 'curl') {
+        for ($i = 0; $i -lt $words.Count; $i++) {
+            $w = $words[$i]
+            if ($script:RxCurlOut.IsMatch($w)) { return 'curl writes its download to a file' }
+            if ($script:RxCurlUpload.IsMatch($w)) { return 'curl uploads a file' }
+            $wl = $lower[$i]
+            if ($wl -eq '-xdelete' -or $wl -eq '--request=delete' -or (($w -ceq '-X' -or $wl -eq '--request') -and $i + 1 -lt $lower.Count -and $lower[$i + 1] -eq 'delete')) {
+                return 'curl sends a DELETE request'
+            }
+        }
+    }
+    if ($n -eq 'wget') {
+        foreach ($w in $words) {
+            if ($script:RxWgetOut.IsMatch($w)) { return 'wget writes its download to a file' }
+        }
+    }
+
+    if (-not $script:GateReadOnlyNative.Contains($n)) {
+        for ($i = 0; $i -lt $lower.Count; $i++) {
+            $word = $lower[$i]
+            $cleanWord = (($word -replace '^(--?|/)', '') -split '=')[0]
+            if ($script:RxGateDestructiveWord.IsMatch($cleanWord)) {
+                return "$n is called with the destructive-sounding argument '$word'"
+            }
+            $bare = $script:RxExeExt.Replace(($word -split '[\\/]')[-1], '')
+            if ($script:GateShell.Contains($bare) -or $bare.StartsWith('pwsh') -or $bare.StartsWith('powershell')) {
+                for ($j = $i + 1; $j -lt $lower.Count; $j++) {
+                    if ($script:RxShellExecFlag.IsMatch($lower[$j])) {
+                        return "$n hands a command line to the shell '$bare'"
+                    }
+                }
+            }
+        }
         foreach ($const in $consts) {
             $parts = @($const -split '\s+' | Where-Object { $_ })
-            if ($parts.Count -lt 2 -or $parts[0] -notmatch '^[\w.\\/:~-]+$') { continue }
-            $partTokens = @($parts[1..($parts.Count - 1)] | ForEach-Object { ConvertTo-GateTextToken -Text $_ })
+            if ($parts.Count -lt 2 -or -not $script:RxCommandWord.IsMatch($parts[0])) { continue }
+            $partTokens = [System.Collections.Generic.List[object]]::new()
+            for ($k = 1; $k -lt $parts.Count; $k++) { $partTokens.Add((ConvertTo-GateTextToken -Text $parts[$k])) }
             $inner = Get-NamedCommandRisk -Name $parts[0] -Tokens $partTokens -Depth ($Depth + 1)
             if ($inner) { return "$n is given a command line: $inner" }
         }
@@ -785,11 +1581,16 @@ function Get-CommandRisk {
 
     if ([string]::IsNullOrWhiteSpace($Command)) { return @() }
 
-    $reasons = New-Object System.Collections.Generic.List[string]
+    $reasons = [System.Collections.Generic.List[string]]::new()
     try {
         # Escape sequences, bidi overrides and zero-width characters can make the prompt show something
         # other than what would run.
-        if ($Command -match '[\p{Cc}\p{Cf}-[\t\r\n]]') { $reasons.Add('contains control or invisible formatting characters') }
+        $hasBadChars = if (Test-NTAIRustActive) {
+            [NewTerminalAI.RustNativeBridge]::HasDisallowedChars($Command)
+        } else {
+            $script:RxDisallowedChars.IsMatch($Command)
+        }
+        if ($hasBadChars) { $reasons.Add('contains control or invisible formatting characters') }
 
         $tokens = $null
         $errors = $null
@@ -805,16 +1606,19 @@ function Get-CommandRisk {
 
             if ($typeName -eq "${ns}CommandAst") {
                 $name = $node.GetCommandName()
-                $elements = @($node.CommandElements)
+                $elements = $node.CommandElements
                 if (-not $name) {
-                    # '& { ... }' is fine: the block is walked like any other node.
                     if ($elements[0].GetType().FullName -ne "${ns}ScriptBlockExpressionAst") {
                         $reasons.Add('invokes a command whose name is only known at run time')
                     }
                     continue
                 }
-                $commandTokens = @()
-                for ($i = 1; $i -lt $elements.Count; $i++) { $commandTokens += @(ConvertTo-GateToken -Element $elements[$i]) }
+                $commandTokens = [System.Collections.Generic.List[object]]::new()
+                for ($i = 1; $i -lt $elements.Count; $i++) {
+                    foreach ($tok in @(ConvertTo-GateToken -Element $elements[$i])) {
+                        $commandTokens.Add($tok)
+                    }
+                }
                 $pipeline = $node.Parent
                 $piped = $pipeline -and $pipeline.GetType().FullName -eq "${ns}PipelineAst" -and $pipeline.PipelineElements.Count -gt 1 -and -not [object]::ReferenceEquals($pipeline.PipelineElements[0], $node)
                 $risk = Get-NamedCommandRisk -Name $name -Tokens $commandTokens -Piped ([bool]$piped)
@@ -825,7 +1629,7 @@ function Get-CommandRisk {
                     $target = $node.Location
                     $targetType = $target.GetType().FullName
                     $toNull = ($targetType -eq "${ns}VariableExpressionAst" -and $target.VariablePath.UserPath -eq 'null') -or
-                        ($targetType -eq "${ns}StringConstantExpressionAst" -and $target.Value -match $script:GateNullDevice)
+                        ($targetType -eq "${ns}StringConstantExpressionAst" -and $script:RxGateNullDevice.IsMatch($target.Value))
                     if (-not $toNull) { $reasons.Add("'>' redirection overwrites a file") }
                 }
             }
@@ -850,11 +1654,18 @@ function Get-CommandRisk {
                 else {
                     $firstArgument = $null
                     if ($node.Arguments -and $node.Arguments.Count -gt 0) { $firstArgument = $node.Arguments[0] }
-                    if ($member -match $script:GateMemberDeny) {
+                    if ($script:RxGateMemberDeny.IsMatch($member)) {
                         $reasons.Add("calls the method .$member()")
                     }
-                    elseif ($member -in 'ForEach', 'Where' -and $firstArgument -and $firstArgument.GetType().FullName -eq "${ns}StringConstantExpressionAst" -and $firstArgument.Value -match $script:GateMemberDeny) {
-                        $reasons.Add("calls the method .$($firstArgument.Value)() through .$member()")
+                    elseif ($member -in 'ForEach', 'Where' -and $firstArgument) {
+                        $argType = $firstArgument.GetType().FullName
+                        if ($argType -eq "${ns}StringConstantExpressionAst") {
+                            if ($script:RxGateMemberDeny.IsMatch($firstArgument.Value)) {
+                                $reasons.Add("calls the method .$($firstArgument.Value)() through .$member()")
+                            }
+                        } elseif ($argType -ne "${ns}ScriptBlockExpressionAst") {
+                            $reasons.Add("calls a dynamically chosen member through .$member()")
+                        }
                     }
                     elseif ($member -eq 'GetType' -and $firstArgument) {
                         $reasons.Add('looks up a type by name at run time')
@@ -862,8 +1673,13 @@ function Get-CommandRisk {
                 }
             }
             elseif ($typeName -eq "${ns}VariableExpressionAst") {
-                if ($node.VariablePath.IsDriveQualified -and $node.VariablePath.DriveName -eq 'alias') {
-                    $reasons.Add('uses the alias: drive, which can redefine command names')
+                if ($node.VariablePath.IsDriveQualified) {
+                    $drive = $node.VariablePath.DriveName
+                    if ($drive -eq 'alias') {
+                        $reasons.Add('uses the alias: drive, which can redefine command names')
+                    } elseif ($drive -eq 'function') {
+                        $reasons.Add('uses the function: drive, which can redefine command names')
+                    }
                 }
             }
             elseif ($typeName -eq "${ns}UsingStatementAst") {
@@ -875,7 +1691,12 @@ function Get-CommandRisk {
         $reasons.Add("could not be analysed ($($_.Exception.Message))")
     }
 
-    return @($reasons | Select-Object -Unique)
+    $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+    $unique = [System.Collections.Generic.List[string]]::new($reasons.Count)
+    foreach ($r in $reasons) {
+        if ($seen.Add($r)) { $unique.Add($r) }
+    }
+    return $unique.ToArray()
 }
 
 function Test-CommandSafety {
@@ -883,6 +1704,46 @@ function Test-CommandSafety {
     param([string]$Command)
 
     return (@(Get-CommandRisk -Command $Command).Count -eq 0)
+}
+
+function Test-CommandSafetyBatch {
+    # Evaluates an array of commands and returns [pscustomobject]@{ Command; Safe; Reasons } for each.
+    # Uses the single-FFI Rust standalone DFA/AST batch engine when active, or pure PowerShell fallback.
+    param(
+        [Parameter(Mandatory = $true)]
+        [AllowEmptyString()]
+        [string[]]$Commands
+    )
+
+    if ($Commands.Count -eq 0) { return @() }
+
+    if (Test-NTAIRustActive) {
+        $joined = [string]::Join("`0", $Commands)
+        $rawOut = [NewTerminalAI.RustNativeBridge]::ClassifyCommandBatch($joined)
+        $parts = $rawOut.Split([char]0)
+        $results = [System.Collections.Generic.List[object]]::new($Commands.Count)
+        for ($i = 0; $i -lt $Commands.Count; $i++) {
+            $summary = if ($i -lt $parts.Length) { $parts[$i] } else { '' }
+            $reasons = if ($summary) { @($summary.Split("`n")) } else { @() }
+            $results.Add([pscustomobject]@{
+                Command = $Commands[$i]
+                Safe    = ($reasons.Count -eq 0)
+                Reasons = $reasons
+            })
+        }
+        return $results.ToArray()
+    }
+
+    $results = [System.Collections.Generic.List[object]]::new($Commands.Count)
+    foreach ($cmd in $Commands) {
+        $reasons = @(Get-CommandRisk -Command $cmd)
+        $results.Add([pscustomobject]@{
+            Command = $cmd
+            Safe    = ($reasons.Count -eq 0)
+            Reasons = $reasons
+        })
+    }
+    return $results.ToArray()
 }
 
 function Show-CommandRisk {
@@ -911,6 +1772,18 @@ function Confirm-FlaggedCommand {
 }
 #endregion Safety gate
 
+function Initialize-HistoryList {
+    if ($null -eq $script:UserHistory) {
+        $script:UserHistory = [System.Collections.Generic.List[object]]::new()
+    } elseif ($script:UserHistory -isnot [System.Collections.Generic.List[object]]) {
+        $list = [System.Collections.Generic.List[object]]::new()
+        foreach ($item in @($script:UserHistory)) {
+            $list.Add($item)
+        }
+        $script:UserHistory = $list
+    }
+}
+
 function Add-ToHistory {
     param(
         [string]$Request,
@@ -918,37 +1791,215 @@ function Add-ToHistory {
         [bool]$Executed
     )
 
+    Initialize-HistoryList
+
+    $safeRequest = if ($Request) { Protect-SensitiveText -Text $Request } else { '' }
+    $safeCommand = if ($Command) { Protect-SensitiveText -Text $Command } else { '' }
+
     $entry = @{
         Timestamp = Get-Date
-        Request = $Request
-        Command = $Command
+        Request = $safeRequest
+        Command = $safeCommand
         Executed = $Executed
         Context = Get-ContextInfo
     }
 
-    $script:UserHistory += $entry
+    $script:UserHistory.Add($entry)
 
-    # Keep only last 50 entries
-    if ($script:UserHistory.Count -gt 50) {
-        $script:UserHistory = $script:UserHistory | Select-Object -Last 50
+    # Keep only last 50 entries in O(1) amortized time
+    if ($script:UserHistory.Count -gt $script:HistoryMaxEntries) {
+        $excess = $script:UserHistory.Count - $script:HistoryMaxEntries
+        $script:UserHistory.RemoveRange(0, $excess)
     }
+
+    if ($env:NEWTERMINAL_AI_HISTORY_FILE) {
+        try {
+            Save-CommandHistory -Path $env:NEWTERMINAL_AI_HISTORY_FILE
+        } catch {
+            Write-Warning "Failed to persist command history: $($_.Exception.Message)"
+        }
+    }
+}
+
+function Save-CommandHistory {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Path
+    )
+
+    Initialize-HistoryList
+    $serializable = [System.Collections.Generic.List[object]]::new($script:UserHistory.Count)
+    foreach ($entry in $script:UserHistory) {
+        $ts = if ($entry.Timestamp -is [datetime]) { $entry.Timestamp.ToString('o') } else { [string]$entry.Timestamp }
+        $pt = if ($entry.Context -and $entry.Context.PathType) { [string]$entry.Context.PathType } else { 'General Directory' }
+        $serializable.Add(@{
+            Timestamp = $ts
+            Request   = Protect-SensitiveText -Text ([string]$entry.Request)
+            Command   = Protect-SensitiveText -Text ([string]$entry.Command)
+            Executed  = [bool]$entry.Executed
+            Context   = @{ PathType = $pt }
+        })
+    }
+    $json = ConvertTo-Json -InputObject $serializable.ToArray() -Depth 4
+    Write-AtomicUtf8File -Path $Path -Content $json -RestrictPermissions
+}
+
+function Import-CommandHistory {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Path
+    )
+
+    if (-not (Test-Path -LiteralPath $Path)) {
+        return
+    }
+    try {
+        $raw = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 -ErrorAction Stop
+        if ([string]::IsNullOrWhiteSpace($raw)) { return }
+        $parsed = @($raw | ConvertFrom-Json -ErrorAction Stop)
+        $list = [System.Collections.Generic.List[object]]::new()
+        $startIdx = [Math]::Max(0, $parsed.Count - $script:HistoryMaxEntries)
+        for ($i = $startIdx; $i -lt $parsed.Count; $i++) {
+            $item = $parsed[$i]
+            $ts = Get-Date
+            if ($item.Timestamp) {
+                $parsedDt = [datetime]::MinValue
+                if ([datetime]::TryParse([string]$item.Timestamp, [ref]$parsedDt)) { $ts = $parsedDt }
+            }
+            $pt = if ($item.Context -and $item.Context.PathType) { [string]$item.Context.PathType } else { 'General Directory' }
+            $list.Add(@{
+                Timestamp = $ts
+                Request   = Protect-SensitiveText -Text ([string]$item.Request)
+                Command   = Protect-SensitiveText -Text ([string]$item.Command)
+                Executed  = [bool]$item.Executed
+                Context   = @{ PathType = $pt }
+            })
+        }
+        $script:UserHistory = $list
+    } catch {
+        Write-Warning "Could not load command history from ${Path}: $($_.Exception.Message)"
+    }
+}
+
+function Get-UniqueWordSet {
+    param([string]$Text)
+    $set = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+    if (-not [string]::IsNullOrEmpty($Text)) {
+        foreach ($m in $script:RxWordToken.Matches($Text)) {
+            if ($m.Length -ge 2) {
+                [void]$set.Add($m.Value.ToLowerInvariant())
+            }
+        }
+    }
+    return $set
+}
+
+function Find-RelevantHistory {
+    param(
+        [Parameter(Mandatory = $true)]
+        [AllowEmptyString()]
+        [string]$Query,
+        [object[]]$History = $null,
+        [string]$PathType = '',
+        [int]$TopK = 5
+    )
+
+    $source = if ($null -ne $History) { @($History) } else { Initialize-HistoryList; $script:UserHistory.ToArray() }
+    $count = $source.Count
+    if ($count -eq 0 -or $TopK -le 0) { return @() }
+
+    $scores = $null
+    if (Test-NTAIRustActive) {
+        $sb = [System.Text.StringBuilder]::new($count * 48)
+        for ($i = 0; $i -lt $count; $i++) {
+            if ($i -gt 0) { [void]$sb.Append([char]0) }
+            $e = $source[$i]
+            $req = if ($e.Request) { ([string]$e.Request).Replace([char]0, ' ').Replace([char]0x1F, ' ') } else { '' }
+            $cmd = if ($e.Command) { ([string]$e.Command).Replace([char]0, ' ').Replace([char]0x1F, ' ') } else { '' }
+            $pt = if ($e.Context -and $e.Context.PathType) { ([string]$e.Context.PathType).Replace([char]0, ' ').Replace([char]0x1F, ' ') } else { '' }
+            [void]$sb.Append($req).Append([char]0x1F).Append($cmd).Append([char]0x1F).Append($pt)
+        }
+        $scores = [NewTerminalAI.RustNativeBridge]::ScoreHistoryBatch($Query, $PathType, $sb.ToString(), $count)
+    } else {
+        $qTokens = Get-UniqueWordSet -Text $Query
+        $qLen = [double]$qTokens.Count
+        $curPt = $PathType.Trim()
+        $scores = [double[]]::new($count)
+        for ($i = 0; $i -lt $count; $i++) {
+            $e = $source[$i]
+            $score = 0.0
+            if ($qLen -gt 0.0) {
+                $reqTokens = Get-UniqueWordSet -Text ([string]$e.Request)
+                if ($reqTokens.Count -gt 0) {
+                    $hits = 0
+                    foreach ($qt in $qTokens) {
+                        if ($reqTokens.Contains($qt)) { $hits++ }
+                    }
+                    $union = [double]($qTokens.Count + $reqTokens.Count - $hits)
+                    if ($union -gt 0.0) { $score += 0.55 * ($hits / $union) }
+                }
+                $cmdTokens = Get-UniqueWordSet -Text ([string]$e.Command)
+                if ($cmdTokens.Count -gt 0) {
+                    $hits = 0
+                    foreach ($qt in $qTokens) {
+                        if ($cmdTokens.Contains($qt)) { $hits++ }
+                    }
+                    $score += 0.25 * ($hits / $qLen)
+                }
+            }
+            $entryPt = if ($e.Context -and $e.Context.PathType) { ([string]$e.Context.PathType).Trim() } else { '' }
+            if ($curPt -and $entryPt.Equals($curPt, [System.StringComparison]::OrdinalIgnoreCase)) {
+                $score += 0.10
+            }
+            $score += 0.10 * ([double]($i + 1) / [double]$count)
+            $scores[$i] = [Math]::Round($score, 6, [System.MidpointRounding]::AwayFromZero)
+        }
+    }
+
+    $ranked = [System.Collections.Generic.List[object]]::new($count)
+    for ($i = 0; $i -lt $count; $i++) {
+        $ranked.Add([pscustomobject]@{
+            Index          = $i
+            RelevanceScore = $scores[$i]
+            Entry          = $source[$i]
+        })
+    }
+    $sorted = $ranked | Sort-Object -Property @{ Expression = 'RelevanceScore'; Descending = $true }, @{ Expression = 'Index'; Descending = $true }
+    $take = [Math]::Min($TopK, $count)
+    $out = [System.Collections.Generic.List[object]]::new($take)
+    $taken = 0
+    foreach ($item in $sorted) {
+        if ($taken -ge $take) { break }
+        $out.Add([pscustomobject]@{
+            Request        = $item.Entry.Request
+            Command        = $item.Entry.Command
+            Executed       = $item.Entry.Executed
+            Context        = $item.Entry.Context
+            RelevanceScore = $item.RelevanceScore
+        })
+        $taken++
+    }
+    return $out.ToArray()
 }
 
 function Show-CommandHistory {
     param([int]$Last = 10)
+
+    Initialize-HistoryList
 
     if ($script:UserHistory.Count -eq 0) {
         Write-AIResponse "No command history available" "info"
         return
     }
 
-    $recentHistory = @($script:UserHistory | Select-Object -Last $Last)
+    $take = [Math]::Min($Last, $script:UserHistory.Count)
+    $start = $script:UserHistory.Count - $take
 
     Write-AIResponse "Recent Command History:" "info"
     Write-Host ""
 
-    for ($i = 0; $i -lt $recentHistory.Count; $i++) {
-        $entry = $recentHistory[$i]
+    for ($i = 0; $i -lt $take; $i++) {
+        $entry = $script:UserHistory[$start + $i]
         if ($entry -and $entry.Timestamp) {
             $status = if ($entry.Executed) { "[OK]" } else { "[FAIL]" }
             $timeStr = $entry.Timestamp.ToString("HH:mm:ss")
@@ -969,7 +2020,7 @@ function Show-CommandHistory {
 }
 
 function Clear-CommandHistory {
-    $script:UserHistory = @()
+    $script:UserHistory = [System.Collections.Generic.List[object]]::new()
     Write-AIResponse "Command history cleared" "success"
 }
 
@@ -1001,13 +2052,9 @@ function Invoke-GeneratedCommand {
         [switch]$Quiet
     )
 
-    # $LASTEXITCODE keeps the exit code of the last native program, possibly one from long before this
-    # command. Clear it so that only this command's exit code is reported.
     Set-Variable -Name LASTEXITCODE -Value 0 -Scope Global
 
     try {
-        # Out-String applies the normal PowerShell formatting (tables, lists, error records).
-        # Passing objects straight to Write-Host would print only their ToString() value.
         Invoke-Expression $Command 2>&1 | Out-String -Stream | Write-CommandOutput
 
         $exitCode = $LASTEXITCODE
@@ -1051,7 +2098,6 @@ function Invoke-AICommand {
         return
     }
 
-    # Silent connection check for clean output mode
     if (-not (Test-OllamaConnection)) {
         if ($CleanOutput) {
             Write-Host "⚠️  Ollama not running" -ForegroundColor Yellow
@@ -1071,8 +2117,6 @@ function Invoke-AICommand {
         Show-ThinkingAnimation -Message "Analyzing your request" -DurationMs 1500
     }
 
-    # A failed generation (model not pulled, timeout, server error) must not take the caller down:
-    # the REPLs run this in a loop, and one of them starts while the module is being imported.
     $command = $null
     try {
         $command = Get-CommandSuggestion -NaturalLanguage $NaturalLanguage
@@ -1122,14 +2166,12 @@ function Invoke-AICommand {
                 return
             }
 
-            # Auto-execute modes never run a flagged command.
             Show-CommandRisk -Command $command -Risk $risk
             Write-Host "   Not run. Use 'ai `"<request>`"' to review and confirm it." -ForegroundColor Gray
             Add-ToHistory -Request $NaturalLanguage -Command $command -Executed $false
             return
         }
 
-        # Show the command being executed for educational purposes
         if ($CleanOutput) {
             Write-Host "💻 " -NoNewline -ForegroundColor Cyan
             Write-Host "$command" -ForegroundColor Yellow
@@ -1160,7 +2202,6 @@ function Invoke-AICommand {
             Write-Host "Edit command: " -NoNewline -ForegroundColor Cyan
             $editedCommand = Read-Host
             if ("$editedCommand".Trim()) {
-                # An edited command goes through the same gate as a generated one.
                 $editedRisk = @(Get-CommandRisk -Command $editedCommand)
                 if ($editedRisk.Count -gt 0 -and -not (Confirm-FlaggedCommand -Command $editedCommand -Risk $editedRisk)) {
                     Write-AIResponse "Command cancelled by user" "info"
@@ -1179,7 +2220,6 @@ function Invoke-AICommand {
 }
 
 function Start-ReplLoop {
-    # Shared loop behind Start-NLMode and Start-AITerminal.
     param(
         [string]$Title,
         [string]$Hint,
@@ -1194,7 +2234,6 @@ function Start-ReplLoop {
     :repl while ($true) {
         $context = Get-ContextInfo
 
-        # Clean prompt with minimal context
         $prompt = if ($PromptPrefix) { "$PromptPrefix>" } else { ">" }
         if ($context.GitBranch) {
             $prompt = if ($PromptPrefix) { "$PromptPrefix($($context.GitBranch))>" } else { "($($context.GitBranch)) >" }
@@ -1203,7 +2242,6 @@ function Start-ReplLoop {
         Write-Host "$prompt " -NoNewline -ForegroundColor Cyan
         $userInput = Read-Host
 
-        # Read-Host returns $null at end of input (closed or redirected stdin): leave instead of spinning.
         if ($null -eq $userInput) {
             break repl
         }
@@ -1244,46 +2282,41 @@ function Start-ReplLoop {
 }
 
 function Start-NLMode {
-    # Lightweight REPL: runs safe commands, refuses flagged ones.
     Start-ReplLoop -Title "🤖 AI Terminal" -Hint "Type commands in natural language. Type 'exit' to quit."
 }
 
-# Create wrapper function for auto-execution with clean output
 function Invoke-AICommandAuto {
     param([string]$NaturalLanguage)
     Invoke-AICommand -NaturalLanguage $NaturalLanguage -AutoExecute -CleanOutput
 }
 
-# Aliases
 Set-Alias -Name "ai" -Value "Invoke-AICommand"
 Set-Alias -Name "aia" -Value "Invoke-AICommandAuto"
 Set-Alias -Name "nl" -Value "Start-NLMode"
 
 function Start-AITerminal {
-    # Main REPL: runs safe commands, asks for a typed "yes" before a flagged one.
     Start-ReplLoop -Title "🤖 AI Terminal - Natural Language Interface" -Hint "Describe what you want to do in plain English. Type 'exit' to quit." -PromptPrefix "AI" -ConfirmFlagged
 }
 
 function Test-InteractiveSession {
-    # True when a person is at the console to answer Read-Host. The REPL must not start when the module
-    # is imported by 'pwsh -Command ...', 'pwsh -File ...', a script, an editor host or a CI job;
-    # a profile that imports this module would otherwise hang every one of those.
     try {
         if ($Host.Name -ne 'ConsoleHost') { return $false }
         if (-not [Environment]::UserInteractive) { return $false }
         if ([Console]::IsInputRedirected) { return $false }
 
         $arguments = @([Environment]::GetCommandLineArgs() | Select-Object -Skip 1)
-        # Switches start with '-' everywhere and also with '/' on Windows (where '/' is not a path root).
         $switch = if ([System.IO.Path]::DirectorySeparatorChar -eq '\') { '^[-/]' } else { '^-' }
-        # -NoExit keeps the console open after -Command, which is how the launchers start the REPL.
         if ($arguments -match "${switch}noe") { return $true }
-        if ($arguments.Count -gt 0 -and $arguments[0] -notmatch $switch) { return $false }   # pwsh script.ps1
+        if ($arguments.Count -gt 0 -and $arguments[0] -notmatch $switch) { return $false }
         if ($arguments -match "${switch}(noni\w*|c|com\w*|cwa|f|fi\w*|e|ec|enc\w*)$") { return $false }
         return $true
     } catch {
         return $false
     }
+}
+
+if ($env:NEWTERMINAL_AI_HISTORY_FILE -and (Test-Path -LiteralPath $env:NEWTERMINAL_AI_HISTORY_FILE)) {
+    Import-CommandHistory -Path $env:NEWTERMINAL_AI_HISTORY_FILE
 }
 
 # Export module members
@@ -1297,11 +2330,16 @@ Export-ModuleMember -Function @(
     'Clear-CommandHistory',
     'Get-ContextInfo',
     'Add-ToHistory',
-    'Show-ThinkingAnimation'
+    'Show-ThinkingAnimation',
+    'Protect-SensitiveText',
+    'Get-NaturalLanguageIntent',
+    'Find-RelevantHistory',
+    'Test-CommandSafetyBatch',
+    'Get-NTAIAcceleratorStatus',
+    'Save-CommandHistory',
+    'Import-CommandHistory'
 ) -Alias @('ai', 'aia', 'nl')
 
-# Welcome message and auto-start in interactive sessions
-# (set NEWTERMINAL_AI_NO_AUTOSTART=1 to import without starting the REPL)
 if (-not $env:NEWTERMINAL_AI_NO_AUTOSTART -and (Test-InteractiveSession)) {
     Write-Host "[SUCCESS $(Get-Date -Format 'HH:mm:ss')] AI Terminal $script:ModuleVersion loaded! Starting natural language interface..." -ForegroundColor Green
     Start-Sleep -Milliseconds 500

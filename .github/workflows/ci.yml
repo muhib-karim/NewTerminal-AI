@@ -68,3 +68,19 @@ jobs:
       - name: Scan every commit for secrets
         run: |
           "$RUNNER_TEMP/gitleaks" git --redact --no-banner .
+
+  rust-accelerator:
+    name: Rust accelerator (ntai-fast)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Clippy and release tests
+        working-directory: rust/ntai-fast
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo test --release -j 4
+          cargo build --release -j 4

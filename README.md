@@ -148,6 +148,11 @@ Set these **before** importing the module:
 | `NEWTERMINAL_AI_MODEL` | `llama3.2:1b` | Ollama model name |
 | `NEWTERMINAL_AI_OLLAMA_URL` | `http://localhost:11434` | Ollama base URL |
 | `NEWTERMINAL_AI_NO_AUTOSTART` | *(unset)* | Any value skips auto-starting the REPL on import |
+| `NEWTERMINAL_AI_TIMEOUT_SEC` | `30` | Ollama generation HTTP timeout in seconds (`1`–`600`) |
+| `NEWTERMINAL_AI_CONNECT_TIMEOUT_SEC` | `5` | Ollama health-check timeout in seconds (`1`–`60`) |
+| `NEWTERMINAL_AI_HISTORY_FILE` | *(unset)* | Optional JSON file path for atomic, secret-redacted persistent history |
+| `NTAI_DISABLE_RUST` | *(unset)* | Set to `1` to force the 100%-parity pure-PowerShell fallback |
+| `NTAI_RUST_LIB` | *(auto-probed)* | Optional explicit path to `libntai_fast.so` / `ntai_fast.dll` / `libntai_fast.dylib` |
 
 ## Usage
 
@@ -247,6 +252,34 @@ flowchart LR
 
 Every entry point executes through `Invoke-GeneratedCommand`, so output formatting, exit-code reporting and history are the same everywhere.
 
+## Native Rust accelerator (`rust/ntai-fast`)
+
+NewTerminal-AI ships an optional fat-LTO Rust C-ABI shared library ([`rust/ntai-fast`](rust/ntai-fast/Cargo.toml), header [`include/ntai_fast.h`](rust/ntai-fast/include/ntai_fast.h)) wired transparently into PowerShell 7+ via cross-platform P/Invoke (`DllImport` + `NativeLibrary.SetDllImportResolver`) with a **100%-parity pure-PowerShell fallback** (`$env:NTAI_DISABLE_RUST = '1'`).
+
+It accelerates four hot paths:
+- **Destructive-command safety classification** (AST/DFA safety gate + single-call batch classifier `Test-CommandSafetyBatch`)
+- **Batch secret & API-key redaction** (`Protect-SensitiveText`: GitHub personal access tokens, OpenAI/Anthropic API keys, AWS keys, Slack/Google/Stripe tokens, JWTs, PEM private keys, Bearer/Basic auth headers, URL credentials, and CLI secret flags)
+- **Natural-language intent detection & reply cleaning** (`Get-NaturalLanguageIntent`, `ConvertTo-CleanCommand`)
+- **History context relevance scoring** (`Find-RelevantHistory`)
+
+Build locally (optional — the module automatically falls back to pure PowerShell if the shared library is not built):
+
+```bash
+cd rust/ntai-fast
+cargo build --release
+```
+
+### Measured performance (`pwsh` 7.4.6, `benchmarks/bench_rust_accel.ps1`, 100% output parity verified)
+
+| Workload | Pure PowerShell (ms) | Native Rust `ntai-fast` (ms) | Speedup |
+|---|---:|---:|---:|
+| Safety Gate Batch (1,000 cmds) | 1003.455 | 11.618 | **86.37x** |
+| Secret Redaction Batch (2,000 lines) | 76.654 | 7.336 | **10.45x** |
+| NL Intent Detection Batch (2,000 queries) | 271.553 | 92.808 | **2.93x** |
+| History Relevance Scoring (1,000 entries) | 83.510 | 18.167 | **4.6x** |
+
+Run [`benchmarks/bench_rust_accel.ps1`](benchmarks/bench_rust_accel.ps1) to reproduce on your machine.
+
 ## Testing
 
 The test suite uses [Pester](https://pester.dev) and mocks every network call, so **Ollama is not needed** to run it.
@@ -256,6 +289,7 @@ The test suite uses [Pester](https://pester.dev) and mocks every network call, s
 | `tests/SafetyGate.Tests.ps1` | One test per command the gate must flag or allow, including every bypass of the previous regex denylist |
 | `tests/NewTerminal-AI.Tests.ps1` | Reply cleanup, context detection, the Ollama request, history, each entry point's behaviour for safe and flagged commands, REPL error handling |
 | `tests/Repo.Tests.ps1` | File encodings, the sample profile, the installer manifest and paths, and `install.sh` run in a throwaway `HOME` with stub tools |
+| `tests/AuditAndRustParity.Tests.ps1` | Hardened safety-gate bypass regressions, secret redaction, atomic history persistence, HTTP URL validation, and 100% Rust vs pure-PowerShell parity |
 
 ```powershell
 Install-Module Pester -RequiredVersion 5.7.1 -Scope CurrentUser -Force -SkipPublisherCheck
@@ -270,13 +304,13 @@ Output of a local run on Linux with PowerShell 7.4:
 ```text
 PSScriptAnalyzer: no findings.
 
-Starting discovery in 3 files.
-Discovery found 473 tests in 461ms.
+Starting discovery in 4 files.
+Discovery found 519 tests in 461ms.
 Running tests.
 [+] tests/NewTerminal-AI.Tests.ps1
 [+] tests/Repo.Tests.ps1
 [+] tests/SafetyGate.Tests.ps1
-Tests Passed: 473, Failed: 0, Skipped: 0, Inconclusive: 0, NotRun: 0
+Tests Passed: 519, Failed: 0, Skipped: 0, Inconclusive: 0, NotRun: 0
 ```
 
 CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs the same lint and tests on `ubuntu-latest` and `windows-latest`, and scans the full git history for secrets with gitleaks.

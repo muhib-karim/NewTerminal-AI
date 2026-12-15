@@ -74,6 +74,36 @@ function Get-AITerminalManifest {
 "@
 }
 
+function Write-AITerminalAtomicFile {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Path,
+        [Parameter(Mandatory = $true)]
+        [string]$Content
+    )
+
+    $fullPath = [System.IO.Path]::GetFullPath($Path)
+    $parent = [System.IO.Path]::GetDirectoryName($fullPath)
+    if ($parent -and -not (Test-Path -LiteralPath $parent)) {
+        New-Item -ItemType Directory -Path $parent -Force | Out-Null
+    }
+    $tmp = Join-Path $parent (".$([System.IO.Path]::GetFileName($fullPath)).$PID.$([guid]::NewGuid().ToString('N')).tmp")
+    $utf8Bom = [System.Text.UTF8Encoding]::new($true)
+    try {
+        [System.IO.File]::WriteAllText($tmp, $Content, $utf8Bom)
+        if ($PSVersionTable.PSVersion.Major -ge 7) {
+            [System.IO.File]::Move($tmp, $fullPath, $true)
+        } elseif (Test-Path -LiteralPath $fullPath) {
+            [System.IO.File]::Replace($tmp, $fullPath, $null)
+        } else {
+            [System.IO.File]::Move($tmp, $fullPath)
+        }
+    } catch {
+        if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+        throw
+    }
+}
+
 Write-Host "🤖 AI Terminal - Windows Installation" -ForegroundColor Green
 Write-Host "===================================" -ForegroundColor Green
 Write-Host ""
@@ -170,7 +200,7 @@ if (Test-Path $sourceModule) {
 
 # Create module manifest
 $manifestPath = Join-Path $modulePath "AITerminal.psd1"
-Get-AITerminalManifest -ModulePath $sourceModule | Out-File -FilePath $manifestPath -Encoding UTF8
+Write-AITerminalAtomicFile -Path $manifestPath -Content (Get-AITerminalManifest -ModulePath $sourceModule)
 
 # Update PowerShell profile
 $profilePath = $PROFILE.CurrentUserAllHosts
@@ -189,10 +219,10 @@ $importLine = "Import-Module AITerminal -Force"
 if (Test-Path $profilePath) {
     $profileContent = Get-Content $profilePath -Raw
     if ($profileContent -notmatch [regex]::Escape($importLine)) {
-        Add-Content -Path $profilePath -Value "`n# AI Terminal Auto-Load`n$importLine"
+        Write-AITerminalAtomicFile -Path $profilePath -Content ($profileContent.TrimEnd() + "`n`n# AI Terminal Auto-Load`n$importLine`n")
     }
 } else {
-    "# AI Terminal Auto-Load`n$importLine" | Out-File -FilePath $profilePath -Encoding UTF8
+    Write-AITerminalAtomicFile -Path $profilePath -Content "# AI Terminal Auto-Load`n$importLine`n"
 }
 
 # Create desktop shortcut for the PowerShell edition the module was installed for
