@@ -22,6 +22,9 @@
 [![Latest release](https://img.shields.io/github/v/release/muhib-karim/NewTerminal-AI)](https://github.com/muhib-karim/NewTerminal-AI/releases)
 [![License: MIT](https://img.shields.io/github/license/muhib-karim/NewTerminal-AI)](LICENSE)
 [![Top language](https://img.shields.io/github/languages/top/muhib-karim/NewTerminal-AI)](https://github.com/muhib-karim/NewTerminal-AI)
+[![GitHub Stars](https://img.shields.io/github/stars/muhib-karim/NewTerminal-AI?style=for-the-badge&color=FBBF24&label=Stars)](https://github.com/muhib-karim/NewTerminal-AI/stargazers)
+[![GitHub Forks](https://img.shields.io/github/forks/muhib-karim/NewTerminal-AI?style=for-the-badge&color=38BDF8&label=Forks)](https://github.com/muhib-karim/NewTerminal-AI/network/members)
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-Support-FFDD00?style=for-the-badge&logo=buymeacoffee&logoColor=071222&labelColor=0B192E)](https://buymeacoffee.com/muhib.karim)
 
 </div>
 
@@ -346,6 +349,17 @@ NewTerminal-AI/
 
 Issues and pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for the workflow. Please keep each pull request focused and say how you tested it.
 
+
+## Support
+
+<p align="center">
+  If <strong>NewTerminal AI</strong> saves you time, consider supporting ongoing development:
+</p>
+<p align="center">
+  <a href="https://buymeacoffee.com/muhib.karim" target="_blank" rel="noopener noreferrer">
+    <img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me a Coffee" height="48">
+  </a>
+</p>
 ## License
 
 [MIT](LICENSE)
