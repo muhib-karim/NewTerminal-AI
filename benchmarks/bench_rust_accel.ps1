@@ -48,7 +48,7 @@ $cmdBatchArr = $cmdBatch.ToArray() # 1,000 commands
 $fakeGh = ('gh' + 'p_') + ('A1b2C3d4E5' * 3) + '987654'
 $fakeSk = ('s' + 'k' + '-') + ('x9y8z7w6v5' * 3)
 $fakeAws = 'AKIA' + '0123456789ABCDEF'
-$fakeJwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV'
+$fakeJwt = 'eyJhbGciOiJIUzI1NiJ9' + '.' + 'eyJzdWIiOiIxMjM0NTYifQ' + '.' + 'SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV'
 $baseTexts = @(
     "curl -H 'Authorization: Bearer $fakeJwt' https://alice:s3cr3t@api.example.com --token $fakeGh"
     "Invoke-RestMethod -Headers @{ 'x-api-key' = '$fakeSk' } https://api.example.com"

@@ -72,7 +72,7 @@ Describe 'Ponytail audit: secret redaction & history hygiene' {
         $goog = 'AIza' + ('SyD9876543210abcdef1234567890ABC' )
         $stripe = 'sk_live_' + '1234567890abcdef1234'
         $jwt = 'eyJhbGciOiJIUzI1NiJ9' + '.' + 'eyJzdWIiOiIxMjM0NTYifQ' + '.' + 'SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV'
-        $pem = "-----BEGIN RSA PRIVATE KEY-----`nMIIEowIBAAKCAQEAtmp`n-----END RSA PRIVATE KEY-----"
+        $pem = ('-----BEGIN ' + 'RSA PRIVATE KEY-----') + "`nMIIEowIBAAKCAQEAtmp`n" + ('-----END ' + 'RSA PRIVATE KEY-----')
 
         $cases = @(
             "curl -H 'Authorization: Bearer $jwt' https://alice:s3cr3tPass@api.example.com"

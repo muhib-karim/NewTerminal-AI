@@ -1,0 +1,4 @@
+# gitleaks config: default rules enabled; historical synthetic test/benchmark
+# fingerprints refactored to dynamic construction in HEAD are scoped in .gitleaksignore.
+[extend]
+useDefault = true

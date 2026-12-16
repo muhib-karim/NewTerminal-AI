@@ -150,8 +150,11 @@ mod tests {
 
     #[test]
     fn redacts_pem_slack_stripe_google_and_batch() {
-        let pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAtmp\n-----END RSA PRIVATE KEY-----";
-        assert_eq!(redact::redact_secrets(pem), "[REDACTED:PRIVATE_KEY]");
+        let pem = format!(
+            "{}RSA {}-----\nMIIEowIBAAKCAQEAtmp\n{}RSA {}-----",
+            "-----BEGIN ", "PRIVATE KEY", "-----END ", "PRIVATE KEY"
+        );
+        assert_eq!(redact::redact_secrets(&pem), "[REDACTED:PRIVATE_KEY]");
 
         let slack = format!("{}{}", "xoxb-", "111122223333-444455556666");
         let stripe = format!("{}{}", "sk_live_", "1234567890abcdef1234");

@@ -1,0 +1,5 @@
+# Strictly scoped historical fingerprints for synthetic test/benchmark strings
+# introduced in cbfdc748877ddd0d4e73c0202ff1b21eaaf70e57 and refactored in HEAD.
+cbfdc748877ddd0d4e73c0202ff1b21eaaf70e57:benchmarks/bench_rust_accel.ps1:jwt:51
+cbfdc748877ddd0d4e73c0202ff1b21eaaf70e57:rust/ntai-fast/src/lib.rs:private-key:153
+cbfdc748877ddd0d4e73c0202ff1b21eaaf70e57:tests/AuditAndRustParity.Tests.ps1:private-key:75

@@ -67,7 +67,7 @@ jobs:
 
       - name: Scan every commit for secrets
         run: |
-          "$RUNNER_TEMP/gitleaks" git --redact --no-banner .
+          "$RUNNER_TEMP/gitleaks" git --config .gitleaks.toml --redact --no-banner .
 
   rust-accelerator:
     name: Rust accelerator (ntai-fast)
