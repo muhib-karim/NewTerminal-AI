@@ -52,6 +52,19 @@ NewTerminal-AI is a PowerShell module that turns natural-language requests ("sho
 - **Model questions answered locally**: "what model are you using?" is answered without an LLM call.
 - **Configurable** through environment variables (see [Configuration](#configuration)).
 
+## NewTerminal-AI vs OpenSH
+
+Looking for a **cross-shell CLI** (Bash, Zsh, and PowerShell) powered by cloud models instead? See [OpenSH](https://github.com/muhib-karim/OpenSH) — our sister project built as a standalone Python CLI. The two tools complement each other cleanly:
+
+| | **NewTerminal-AI** | **[OpenSH (`opsh`)](https://github.com/muhib-karim/OpenSH)** |
+|---|---|---|
+| **Form factor & shell** | Native **PowerShell module** (`.psm1`) for PowerShell 7+ and Windows PowerShell 5.1 | Cross-platform standalone Python CLI (**Bash**, **Zsh**, and **PowerShell** across Linux, macOS, Windows) |
+| **LLM backend** | **Local Ollama** (`llama3.2:1b` by default — runs offline with zero cloud API keys) | Cloud APIs (**Groq** / **Google Gemini**) via stdlib `urllib` |
+| **Safety gate** | Native **PowerShell AST** walker (`System.Management.Automation.Language.Parser`) + optional `ntai-fast` C-ABI Rust accelerator | Shell-agnostic normalizer & guard + optional `opensh_fast` PyO3 Rust DFA |
+| **Entry points** | `ai` (confirm), `aia` (auto-run safe), `nl`, and `AI>` REPL inside your PowerShell session | Interactive shell (`opsh`), scripted one-shot (`opsh -c`), and standalone PyInstaller binaries |
+
+Use **NewTerminal-AI** for deep PowerShell AST gating with local Ollama models; use **OpenSH** when you want a single cross-shell CLI across Linux, macOS, and Windows backed by Groq or Gemini.
+
 ## Demo
 
 A safe command runs and its output is formatted the way PowerShell normally formats it (the generated command depends on the model):
@@ -322,17 +335,20 @@ CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs the same lint a
 
 ```text
 NewTerminal-AI/
-├── NewTerminal-AI.psm1               # The module (all runtime logic, including the safety gate)
+├── NewTerminal-AI.psm1               # The module (all runtime logic, safety gate, and Rust P/Invoke bridge)
 ├── Microsoft.PowerShell_profile.ps1  # Sample profile with tab completion
 ├── install.ps1 / install.sh          # Installers (Windows / Linux + macOS)
+├── rust/ntai-fast/                   # Optional fat-LTO Rust C-ABI accelerator crate
+├── benchmarks/                       # Reproducible Rust vs PowerShell benchmark suite
 ├── tests/
 │   ├── NewTerminal-AI.Tests.ps1      # Module behaviour
 │   ├── SafetyGate.Tests.ps1          # Safety gate cases
+│   ├── AuditAndRustParity.Tests.ps1  # Bypass regressions, redaction, and Rust/PS parity
 │   └── Repo.Tests.ps1                # Encodings, profile, installers
 ├── tools/Invoke-Lint.ps1             # PSScriptAnalyzer wrapper
-├── docs/banner.svg                   # README banner
+├── docs/                             # Landing page, banner, and brand assets
 ├── examples/basic-usage.md           # Example requests
-└── .github/workflows/                # ci.yml (lint, tests, gitleaks), release.yml (zip on v* tags)
+└── .github/workflows/                # ci.yml (lint, tests, gitleaks, rust) & release.yml (module + ntai-fast + SHA256SUMS.txt)
 ```
 
 ## Limitations and roadmap

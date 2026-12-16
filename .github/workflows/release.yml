@@ -3,51 +3,29 @@ name: NewTerminal Release
 on:
   push:
     tags:
-      - "v*.*"   # Runs on version tags like v1.0, v1.1, etc.
+      - "v*"   # Runs on version tags like v2.3.0, v2.4.0, etc.
 
 permissions:
   contents: read
 
 jobs:
   verify:
-    name: Lint & test
+    name: Verify module, lint & Rust tests
     runs-on: ubuntu-latest
     defaults:
       run:
         shell: pwsh
+    outputs:
+      version: ${{ steps.tag-check.outputs.version }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Install Pester and PSScriptAnalyzer
-        run: |
-          Set-PSRepository PSGallery -InstallationPolicy Trusted
-          Install-Module Pester -RequiredVersion 5.7.1 -Scope CurrentUser -Force -SkipPublisherCheck
-          Install-Module PSScriptAnalyzer -RequiredVersion 1.25.0 -Scope CurrentUser -Force
-
-      - name: Lint (PSScriptAnalyzer)
-        run: ./tools/Invoke-Lint.ps1
-
-      - name: Unit tests (Pester)
-        run: |
-          Import-Module Pester -RequiredVersion 5.7.1
-          Invoke-Pester -Path ./tests -CI
-
-  build-release:
-    name: Build and publish
-    needs: verify
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write   # needed to create the release
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Check that the tag matches the module version
+      - name: Check that tag matches module version
+        id: tag-check
+        shell: bash
         run: |
           version="$(sed -n "s/^\$script:ModuleVersion = '\([0-9.]*\)'.*/\1/p" NewTerminal-AI.psm1)"
           if [ -z "$version" ]; then
@@ -58,18 +36,137 @@ jobs:
             echo "::error::Tag ${GITHUB_REF_NAME} does not match module version ${version}. Update \$script:ModuleVersion before tagging."
             exit 1
           fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
 
-      - name: Build release ZIP
+      - name: Install Pester and PSScriptAnalyzer
         run: |
-          dir="newterminal-${GITHUB_REF_NAME}"
-          mkdir -p "$dir"
-          cp NewTerminal-AI.psm1 install.ps1 install.sh README.md LICENSE CHANGELOG.md "$dir/"
-          chmod +x "$dir/install.sh"
-          (cd "$dir" && zip -r "../${dir}.zip" .)
+          Set-PSRepository PSGallery -InstallationPolicy Trusted
+          Install-Module Pester -RequiredVersion 5.7.1 -Scope CurrentUser -Force -SkipPublisherCheck
+          Install-Module PSScriptAnalyzer -RequiredVersion 1.25.0 -Scope CurrentUser -Force
+
+      - name: Lint (PSScriptAnalyzer)
+        run: ./tools/Invoke-Lint.ps1
+
+      - name: Unit tests (Pester, pure-PowerShell fallback)
+        env:
+          NTAI_DISABLE_RUST: "1"
+        run: |
+          Import-Module Pester -RequiredVersion 5.7.1
+          Invoke-Pester -Path ./tests -CI
+
+      - name: Rust clippy and release tests (ntai-fast)
+        shell: bash
+        working-directory: rust/ntai-fast
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo test --release --locked -j 4
+
+  build-native:
+    name: Build & test (${{ matrix.target }})
+    needs: verify
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x86_64
+            lib_name: libntai_fast.so
+            archive_ext: tar.gz
+          - os: windows-latest
+            target: windows-x86_64
+            lib_name: ntai_fast.dll
+            archive_ext: zip
+          - os: macos-latest
+            target: macos-arm64
+            lib_name: libntai_fast.dylib
+            archive_ext: tar.gz
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build ntai-fast native library
+        working-directory: rust/ntai-fast
+        run: cargo build --release --locked -j 4
+
+      - name: Verify Rust accelerator status & Pester parity
+        shell: pwsh
+        run: |
+          Set-PSRepository PSGallery -InstallationPolicy Trusted
+          Install-Module Pester -RequiredVersion 5.7.1 -Scope CurrentUser -Force -SkipPublisherCheck
+          $env:NEWTERMINAL_AI_NO_AUTOSTART = '1'
+          Import-Module ./NewTerminal-AI.psm1 -Force
+          $status = Get-NTAIAcceleratorStatus
+          $status | Format-List
+          if ($status.Backend -ne 'Rust' -or -not $status.RustLoaded) {
+            throw "Expected ntai-fast Rust backend to load, got: $($status | Out-String)"
+          }
+          Import-Module Pester -RequiredVersion 5.7.1
+          Invoke-Pester -Path ./tests -CI
+
+      - name: Package platform bundle (Unix)
+        if: matrix.archive_ext == 'tar.gz'
+        shell: bash
+        run: |
+          bundle="newterminal-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          mkdir -p "dist/${bundle}/native"
+          cp NewTerminal-AI.psm1 Microsoft.PowerShell_profile.ps1 install.ps1 install.sh README.md LICENSE CHANGELOG.md "dist/${bundle}/"
+          cp "rust/ntai-fast/target/release/${{ matrix.lib_name }}" "dist/${bundle}/native/${{ matrix.lib_name }}"
+          chmod +x "dist/${bundle}/install.sh" "dist/${bundle}/native/${{ matrix.lib_name }}"
+          tar -C dist -czf "dist/${bundle}.tar.gz" "${bundle}"
+
+      - name: Package platform bundle (Windows)
+        if: matrix.archive_ext == 'zip'
+        shell: pwsh
+        run: |
+          $bundle = "newterminal-${env:GITHUB_REF_NAME}-${{ matrix.target }}"
+          $dir = Join-Path 'dist' $bundle
+          New-Item -ItemType Directory -Path (Join-Path $dir 'native') -Force | Out-Null
+          Copy-Item NewTerminal-AI.psm1, Microsoft.PowerShell_profile.ps1, install.ps1, install.sh, README.md, LICENSE, CHANGELOG.md -Destination $dir
+          Copy-Item "rust/ntai-fast/target/release/${{ matrix.lib_name }}" -Destination (Join-Path $dir "native/${{ matrix.lib_name }}")
+          Compress-Archive -Path "$dir/*" -DestinationPath "dist/${bundle}.zip"
+
+      - name: Upload platform bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: bundle-${{ matrix.target }}
+          path: dist/newterminal-${{ github.ref_name }}-${{ matrix.target }}.${{ matrix.archive_ext }}
+
+  publish-release:
+    name: Package universal bundle, checksums & publish
+    needs: [verify, build-native]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download platform bundles
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          path: artifacts
+
+      - name: Build universal pure-PowerShell bundle and SHA256SUMS.txt
+        run: |
+          mkdir -p release
+          find artifacts -type f \( -name '*.zip' -o -name '*.tar.gz' \) -exec cp {} release/ \;
+          universal="newterminal-${GITHUB_REF_NAME}"
+          mkdir -p "stage/${universal}"
+          cp NewTerminal-AI.psm1 Microsoft.PowerShell_profile.ps1 install.ps1 install.sh README.md LICENSE CHANGELOG.md "stage/${universal}/"
+          chmod +x "stage/${universal}/install.sh"
+          (cd stage && zip -r "../release/${universal}.zip" "${universal}")
+          (cd release && LC_ALL=C sha256sum newterminal-* | sort -k2 > SHA256SUMS.txt && cat SHA256SUMS.txt)
 
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" "newterminal-${GITHUB_REF_NAME}.zip" \
-            --title "$GITHUB_REF_NAME" --generate-notes --verify-tag
+          gh release create "$GITHUB_REF_NAME" release/* \
+            --title "NewTerminal-AI $GITHUB_REF_NAME" \
+            --generate-notes \
+            --verify-tag
