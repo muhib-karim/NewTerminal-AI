@@ -19,12 +19,12 @@
 **Plain English in, PowerShell out, powered by local Ollama models.**
 
 [![CI](https://github.com/muhib-karim/NewTerminal-AI/actions/workflows/ci.yml/badge.svg)](https://github.com/muhib-karim/NewTerminal-AI/actions/workflows/ci.yml)
-[![Latest release](https://img.shields.io/github/v/release/muhib-karim/NewTerminal-AI)](https://github.com/muhib-karim/NewTerminal-AI/releases)
-[![License: MIT](https://img.shields.io/github/license/muhib-karim/NewTerminal-AI)](LICENSE)
-[![Top language](https://img.shields.io/github/languages/top/muhib-karim/NewTerminal-AI)](https://github.com/muhib-karim/NewTerminal-AI)
-[![GitHub Stars](https://img.shields.io/github/stars/muhib-karim/NewTerminal-AI?style=for-the-badge&color=FBBF24&label=Stars)](https://github.com/muhib-karim/NewTerminal-AI/stargazers)
-[![GitHub Forks](https://img.shields.io/github/forks/muhib-karim/NewTerminal-AI?style=for-the-badge&color=38BDF8&label=Forks)](https://github.com/muhib-karim/NewTerminal-AI/network/members)
-[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-Support-FFDD00?style=for-the-badge&logo=buymeacoffee&logoColor=071222&labelColor=0B192E)](https://buymeacoffee.com/muhib.karim)
+[![Latest release](docs/badge-release.svg)](https://github.com/muhib-karim/NewTerminal-AI/releases)
+[![License: MIT](docs/badge-license.svg)](LICENSE)
+[![Top language](docs/badge-language.svg)](https://github.com/muhib-karim/NewTerminal-AI)
+[![GitHub Stars](docs/badge-stars.svg)](https://github.com/muhib-karim/NewTerminal-AI/stargazers)
+[![GitHub Forks](docs/badge-forks.svg)](https://github.com/muhib-karim/NewTerminal-AI/network/members)
+[![Buy Me a Coffee](docs/badge-buy-me-a-coffee.svg)](https://buymeacoffee.com/muhib.karim)
 
 </div>
 
